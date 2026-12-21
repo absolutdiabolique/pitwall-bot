@@ -74,14 +74,17 @@ Python script, never opened with the Read tool).
 - **`bots/optimal_line_v3.py`** — hand-tuned controller with a precomputed whole-lap racing line (see the
   curvature gotcha above), plus v3-aware wake/thermal/brake-bias/ERS logic. Solo lap ~65.6s on Classic
   (vs. ~67.5s for a plain reactive-heuristic line). Validated safe in multi-car testing.
-- **`bots/neural_net_v3.py`** — 59→64→32→3 tanh-MLP (6,019 params), pure-Python forward pass, trained by
-  behavior cloning on ~51k samples logged from `optimal_line_v3.py` across 12 races / 6 track types
-  (`sklearn.neural_network.MLPRegressor`, `hidden_layer_sizes=(64,32)`, `activation="tanh"`, `alpha=1e-4`).
-  R² ≈ 0.99 / 0.985 / 0.965 (steer/throttle/brake). Solo pace nearly matches the teacher.
-  **Known gap, not yet fixed**: the 59 inputs have no explicit nearby-car relative position/speed, only
-  indirect lidar-style hits, so it racked up 19 collisions in multi-car (power/technical/flowing) testing.
-  Not race-ready as-is. Fix path (agreed, not yet started): add car-relative features (`rel_x`, `rel_y`,
-  closing speed per nearby car) to the 59-dim input and retrain on denser-traffic data.
+- **`bots/neural_net_v3.py`** — (Dec 20 2026 retrain on the current teacher, see section 6) 95→256→96→3 tanh MLP with a linear input
+  skip, 49.8 k parameters, pure-Python forward pass (numpy only for the line build in `setup()` and two `np.interp` per tick), weights
+  embedded as base64 float16 (the game refuses scripts > 200 000 chars; the bot is ~170 k). Behavior-cloned from the minimum-curvature-line
+  teacher on 150 generated tracks + Classic (dry and rain), then 2 DAgger rounds; no lidar; sees the racing line's curvature/offsets and
+  wetness. On the 21 benchmark tracks: solo/5-car/stint 0 DNF, 0 collisions, 0 s off-track (teacher the same), +0.2 / +0.2 / +0.6 % finish
+  time vs the teacher; mixed field +0.4 % with 18 collisions vs the teacher's 15 (Classic best lap 62.98 s vs 63.06 s). Built by
+  `tools/nn/build_bot.py` from `tools/nn/bot_template.py` + `tools/nn/weights/neural_net_v3.json` - edit the template, never the generated bot.
+- **`bots/neural_net_v3_legacy.py`** — the previous network (59→64→32→3, 6,019 params, behavior-cloned on ~51k samples from 12 races
+  with an *old* teacher, sklearn `MLPRegressor`; R² 0.99 / 0.985 / 0.965). Fine on Classic (67.2 s) but a lone car fails on most generated
+  tracks (6/21 DNF, 626 collisions, ~4,000 s off-track solo; 7 DNF / 3,497 collisions in 5-car races). Kept only for comparison; also in
+  git history (`117f567`).
 
 ## 3. Open thread: unresolved live bug (in the game, not in this repo)
 
@@ -97,7 +100,14 @@ once) — regenerate it by stripping the `_build_line`/`OPT_S`/`OPT_N`/`OPT_K` p
 of `bots/optimal_line_v3.py` and reverting to `offset = clip(k_here * LINE_GAIN, -5, 5)` with `k_here = max
 curvature over the next ~40m`, plus a single backward-only braking pass directly over `ahead[i]["curvature"]`.
 
-Next step if resuming this: build an instrumented version with `print()` diagnostics and run it supervised in
+**Update Dec 2026 — probably reproduced, see section 5.** With a 5-car same-bot race on generated street/technical
+tracks the *old* optimal-line bot spends 40-80 s per car on the grass, collides repeatedly and needs tow-truck
+recoveries (the earlier forced-collision tests were the wrong tool; ordinary traffic on tight tracks is enough). Three
+causes compound: a zero-floor brake cap, the step-change dodge, and cooked tyres. All three are fixed in the current
+`optimal_line_v3.py`. Not confirmed against the actual live incident (no live logs here), but the symptoms
+(many track-limit hits, cars sliding on grass at low speed) match.
+
+Next step if resuming this (only if it recurs): build an instrumented version with `print()` diagnostics and run it supervised in
 Practice mode, since blind simulation-based reproduction wasn't productive. Not yet started — needs a
 go-ahead.
 
@@ -120,3 +130,208 @@ Open design questions, not yet resolved:
 
 Nothing has been built yet — this section exists so a resumed conversation doesn't have to re-derive the
 design questions from scratch.
+
+## 5. Benchmark-driven improvement pass (Dec 2026)
+
+Harness: `tools/bench.py` (see README). Everything below was found by looking at *many tracks, traffic and long
+stints*; a single Classic lap hides all of it. The game checkout used was upstream `siddharthahiremath/pitwall`
+`main` (the `absolutdiabolique/pitwall-1` fork was behind and has no API v3).
+
+**What was wrong, in order of impact**
+1. **Brake cap collapsed to zero.** drive()'s friction-circle clamp was `sqrt(max(0, grip^2 - lat_need^2))`, i.e. *no
+   braking at all* once lateral demand reached the grip limit, while the planner's braking pass floors the same term
+   at 15%. On tight tracks (street/technical) the car arrived a little hot, coasted instead of braking, slid, and
+   ran wide: lap times of 80-130 s vs 71-75 s. Fix: floor scaled by overspeed (`BRAKE_FLOOR_OVER_GAIN`), zero when
+   on target so clean tracks are untouched. A flat 15% floor also worked but cost ~0.35 s/lap on Classic.
+2. **Step-change dodge cascade.** Dodging a car ahead by jumping the lateral target to +/-5.5 m at 55 m/s overshoots
+   the track edge; a slid-out car then becomes the next follower's obstacle, so the whole pack goes onto the grass.
+   Dirty air (wake derates downforce) at a 98%-of-grip target is what starts it. Replaced by Gipps-style following:
+   `v_safe = -b*tau + sqrt((b*tau)^2 + v_lead^2 + 2*b*gap)` with b=24, tau=0.25 (flat plateau - 12..30 all similar).
+   5 same-bot cars: 87 -> 0 collisions. Tried a slew-rate-limited dodge too: no pace gain over not dodging.
+3. **Slides.** The sim multiplies grip by `kinetic_grip` (0.8) while sliding; the planner ignored that and kept
+   targeting full-grip corner speeds. Now plans with it.
+4. **Tyre cliff on tight tracks.** Usage ~1.0 everywhere -> heat ~ usage^2 -> tyres hit the 170 degC cap in ~3 laps
+   (optimum 86/94/101 for soft/medium/hard), grip falls to ~55%, wear accelerates (`1 + .025*hot`). Laps went
+   71 -> 76 -> 89 -> 167 s. Pit rule only looked at wear (>0.82 on tight tracks), far too late. Fix: derate grip-use as
+   the hottest tyre passes optimum+8 degC (full 0.25 derate over the next 40 degC; off in quali), and pit when
+   tyre-only grip (load-weighted `wheels[*].grip`) < 0.80. Deliberately NOT `tyre_grip_factor`: it also contains road
+   grip and wetness, so a green/damp track could trigger a pit stop every lap.
+5. **Rain.** Benchmarked with `BENCH_RAIN=start,duration,peak` (one scripted `Weather` cell; needs race rules, which
+   the harness switches on - weather does not advance under practice rules). Driving at 98% of `tyre_grip_factor`
+   while the track is still getting wetter each lap leaves no margin: a 4 m/s sideways drift flips the car into
+   "sliding" (grip x0.8), which it then cannot recover from, so it goes off, takes a +5 s track-limit penalty, and
+   in a pack takes others with it (44 track-limit hits / 5 collisions on the 6-track set, 75 / 22 in a wet-from-the-
+   start race). Fix: `grip_use -= WET_DERATE * min(1, local_wetness / WET_SPAN)` (0.20 over 0.40; applies in quali
+   too), giving 0-2 hits and 0 collisions and 2-12% less total time (the saved penalties and recoveries pay for the
+   slower corners) across four rain profiles. Tried and rejected: capping path curvature by grip (understeers off the
+   track; 7-30% worse in total time, with 180-450 track-limit hits), a stronger or weaker slide counter-steer (`0.08*v_lat` -> 0.15 is much worse; 0.03 is a bit
+   better alone but not once the wet margin is in; 0 is worse), zero or full brake while sliding (worse), holding the
+   slide response a few ticks after the slide ends (a wash). The tyre choice itself (inter/wet crossovers at wetness
+   ~0.22/~0.78) was already fine; in the Classic trace the first slide came on the *slick* tyre at wetness 0.14,
+   before the switch to inters.
+6. **Overtaking is not a measured gap.** `bench.py pass`: the candidate starts last behind five slower (-4%, -2%),
+   equal-pace, or `examples/` rivals, 4 laps, 21 tracks. It is rank 1 on all 21 in every variant with zero contact.
+   The drafting car behind is faster than the car in front (the front car gets no slipstream, laps ~1 s slower), so the
+   pass happens on its own; the Gipps follower only has to avoid contact while it does. This says nothing about
+   passing a rival that defends, or one that is genuinely faster on the same line.
+7. **The racing line was barely a racing line (user report: "painfully slow in sharp corners", Dec 2026).** The user
+   said the bot dropped under 150 km/h in a ~90-degree corner where the best bot stayed above 200, and that the best bot
+   maxes downforce, then drag, tyres, weight, minimal battery. Findings, in the order they were found:
+   - At the slowest apexes the old bot was already using 0.9-1.0 of the grip it had (lateral accel / `car.grip()`), and a
+     hairpin of radius R can only do `sqrt(mu*g*R)` (R=30 m -> ~88 km/h; aero is negligible below ~100 km/h), so the
+     driving was not the problem and "200+" belongs to ~100 m radius corners. Not a grip-use or braking problem either:
+   - setup splits (downforce 8-10, drag 4-8, battery 0, tyres 0-6, weight 0-4, incl. 10/8/0/0/0): all within 0.7% of the
+     searched setup (downforce 6 -> 10 is only +4.7% `k_down`). Tyre compound in stints: soft 14490, medium 14168, hard
+     14195 vs 14178 (the 4-lap solo suites always start on medium, so they cannot show compound effects). Thermal derate
+     off: +1.1% slower; `GRIP_USE=1.0`: collision for nothing; `BRAKE_USE=0.94`: +1.3% slower. The built-in autodrive
+     (`examples/v3_template.py`) corners 20-30 km/h slower than this bot. `FORCE_SETUP` in the bot is an A/B switch.
+   - **Root cause: the line.** `_build_line`'s curvature-proportional target + Tikhonov smoothing gave a path whose sum of
+     squared curvature was within 0.5% of the plain centreline's (Classic: tightest radius 49.5 m vs centreline 51.5 m)
+     and it only used +-5.7 of the 7.5 m half-width. Every corner was driven at roughly its centreline radius.
+   - Fix: `_min_curv_offsets()` - box-constrained minimum-curvature solve (Braghin-style linearisation: curvature_i ~
+     N_i . (p[i-1] - 2 p[i] + p[i+1]) / ds^2 is linear in the offsets; projected Gauss-Seidel, which is monotone so it
+     cannot be worse than the centreline; 0.04 s). A first attempt with a flawed active-set solve came out *worse* than
+     the centreline - check any line solver against the centreline's sum k^2 before trusting its lap time.
+     In the lap model it gave -5.3% (Classic 7.8%); in the sim 4 laps solo -4.5% best lap, slowest corner speeds
+     technical/12 78 -> 91, street/13 67 -> 84, Classic 121 -> 129, power/11 110 -> 120 km/h, Classic best lap
+     65.6 s (original) / 66.1 s -> 63.1 s.
+   - Costs, and what paid for them: the wider line at `GRIP_USE` 0.98 slid off (20 collisions, 92 s off-track solo; 63 in
+     the 5-car race). Edge margin 0.6 -> 2.5 m did not fix it (it only costs time), a lateral-movement penalty in the
+     solve (`MINCURV_SMOOTH`) fixes it but costs more lap time than lowering grip-use, and `GRIP_USE` 0.98 -> 0.88 was the
+     clean point (0.90: 2 collisions; lap time moves <0.5% from 0.98 to 0.90). Stints then still slid late in a stint
+     (worn, hot tyres; street/33 at an S-bend, 15 excursions) with the throttle pinned at 4-5 degrees of slip, before the
+     sim flags `sliding`: a pre-emptive throttle fade (`TC_ONSET_DEG` 3, `TC_SPAN_DEG` 2.5, `TC_MIN` 0.2) removed all of
+     them. With it, 0.90-0.96 are 0.4-0.8% faster still but bring back 2-16 solo collisions, so 0.88 stays.
+   - Final, original -> current: solo 4 laps 1424.9 -> 1258.7 summed mean (0 collisions, 0 s off-track); 5-car race
+     0/0 and -9.2% finish time; 8-car mixed 285 -> 20 collisions, 2201 -> 63 s off-track, -16.1%; 20-lap stints
+     15883 -> 13465 (-15.2%) with no grass; rain, 4 profiles: 280/411/133/169 track-limit hits -> 1/1/0/0, collisions
+     93/148/35/46 -> 0; overtaking test still rank 1 on 21/21.
+   - Upstream `main` moved 49 commits (to b2be51f) past the checkout used here; only track-limit wheel geometry changed in
+     physics and benchmark numbers were identical on it.
+   - Not validated: real qualifying (`GRIP_USE_QUALI` 1.00 -> 0.90 was scaled by hand), and whether the site's current map
+     now shows the corner speed the user expects. The NN bot was distilled from the old teacher and was stale until the Dec 20 retrain (section 6).
+
+**Gotchas for the next person**
+- The harness has no race director, so `session.laps_total` was `None` until it was patched in: any rule that
+  depends on laps remaining (e.g. "no pit stop in the last 2 laps") silently never fired, and pass mode showed a
+  phantom "rank 6" on technical/22 that was a pit stop on the final lap. `bench.py` now supplies `laps_total`.
+  Dry-suite numbers moved by <0.5% when this was fixed (solo summed mean 1321.4 -> 1315.7, stints 14222 -> 14178).
+- Races default to **50 laps** (`PITWALL_LAPS`); 3-4 lap tests miss tyre behaviour entirely - always include a stint.
+- The harness is deterministic; identical configs give identical numbers, but outcomes are chaotic - a one-line
+  tweak can move a single track's collision count by +/-10. Only trust differences that show up across the whole
+  21-track sweep in more than one suite (solo, race, mixed, stint).
+- Setting `SIM.phase = "quali"` while `rules == "practice"` (what `BENCH_PHASE=quali` does) is not a combination the
+  game really runs: even the old bot takes ~175 s laps on Classic. Quali behaviour is therefore *not* validated.
+- NN bot (the legacy network): Classic 67.2 s solo, but on generated tracks a lone car fails (6/21 DNF). Wrapping its output in a
+  follower/brake-floor layer did not help; retraining on many tracks did (section 6).
+
+**Not done / next candidates**
+- Retrain the NN bot on the *current* teacher (minimum-curvature line, GRIP_USE 0.88, traction control, rain margin) with
+  rain in the data: it was distilled from the old teacher and is ~5% slower than the current one and has no rain margin.
+- Line quality beyond minimum curvature (late apex into long straights, a time-optimal solve) and a steering controller
+  that tracks fast lateral transitions better would let GRIP_USE go back up (0.90-0.96 are 0.4-0.8% faster but slide).
+- Real overtaking/defending (side choice with room check, early, smooth, hysteresis) - only worth building against a
+  rival that is NOT slower and defends its line; the `pass` benchmark above cannot show a need for it. Related: it also queues behind a *stationary* car on its line (the game tows a stuck car after 10 s below 1 m/s, so
+  the wait is bounded, but a bypass for blockers with speed < 5 m/s would be cleaner). Standing grid starts were not
+  benchmarked either - the harness launches cars from their boxes 1 s apart.
+- Weather: the teacher is now validated in four single-cell rain profiles (item 5). Still open: the remaining
+  heavy-rain case (wet from lap 1: 1 tow, ~54 s off-track on the 6-track set), a rain cell that arrives mid-pit-window,
+  and the NN bot, which has no rain margin (same off-track/tow counts as the old teacher in rain) - retrain it after
+  the teacher is final, with rain in the data. The pit stop rule is deliberately disabled when wetness >= 0.15.
+- Strategy is reactive only (pit on wear/grip/wrong-tyre); there is no lookahead using `weather.forecast` to pit
+  *before* the rain arrives or to time a stop around traffic. Not measured: the forecast is noisy
+  (sigma 0.05 -> 0.30 over 20 min), so it needs its own benchmark before it is trusted.
+- Remaining mixed-field contacts (44 in 84 car-races vs 285 originally) are mostly on the grass edge around other
+  bots' wrecks - a long tail, not one bug.
+
+## 6. Neural-net retrain (Dec 2026)
+
+Result and commands: README "Neural net" / "Neural-net pipeline". What was learned doing it:
+
+**What worked**
+- Lots of tracks, validated by track. 150 train tracks (seeds 100-129, 5 types) + Classic; validation tracks (seeds 200-211) are in no
+  dataset; the benchmark seeds (11-45) were only run for the final numbers. Random-sample validation would have said R² 0.99 all along.
+- Dropping lidar. The 36 lidar rays are effectively a fingerprint of the track position, which is what lets a net memorise 12 tracks.
+  Not ablated on its own (data, features and DAgger all changed at once), but the retrained net has no lidar and generalises.
+- Physics helper inputs (corner-speed + braking envelope from curvature, grip and downforce; Gipps safe speed) from the start; then adding
+  4 "pedal law on that envelope" helper inputs + a linear input→output skip (and fixing the slide label, below) took held-out R² for
+  throttle 0.946→0.979 and brake 0.952→0.967.
+- DAgger rounds. Round-0-only (teacher data, no DAgger; 128x64, plain loss) already drives held-out tracks, but on the 60 validation tracks the
+  shipped recipe (3 DAgger rounds, asymmetric brake/throttle loss, 192x96) took collisions from 11/45/124 (solo/5-car/mixed) to 8/30/76 (teacher: 9/23/84).
+  Those changes were not ablated one by one, and each single number is noisy.
+- Letting the net follow cars by itself (3 car slots + closing speed as inputs; teacher labels contain the Gipps rule).
+
+**What did not, or bit me**
+- A Gipps clamp (the teacher's follower rule) after the net doubled collisions on held-out tracks (5-car 38→83, mixed 90→162): its hard
+  stops get cars rear-ended and it fights the net. `SAFETY_CLAMP = False` in the template; the code stays for reproducibility.
+- Double slide-recovery: the teacher adds `0.08*v_lat` to steer while sliding; labels already contained it and my bot added it again
+  (steer -0.59 vs -0.22 in a slide). Labels are now collected without that term and the bot adds it once.
+- Steering-noise injection for the teacher (DART): sigma 0.05 already wrecks the teacher on a 98 %-of-grip line (off-track 10-30 s/3 laps),
+  so use sigma 0.015-0.05, and keep pedal glitches rare.
+- Capacity is not the limit: 256x128 vs 128x64 improved val MSE by ~5 %; closed loop is within noise (192x96 shipped).
+- Weighting steering 4x halved steering MSE but did not change how often the car slides - the ~2x higher slide rate than the teacher on
+  tight tracks (street/technical; it drives at 98 % of grip, a few % of control error crosses the limit) is why it pits more in stints and is ~2 % slower.
+- Closed-loop results are chaotic: identical nets with float32 vs float16 weights moved mixed-field collisions 37 → 24 and race off-track
+  10 s → 0 s. Compare nets over 60 tracks x several suites, never on one number.
+- Some "held-out" tracks are hard for the teacher too (flowing/206: teacher 9 solo collisions and 23 in a 5-car race). Judge the student against the teacher on the same tracks.
+- **The game rejects bot scripts over 200 000 characters** (`MAX_CODE` in server.py). A decimal-literal 31 k-parameter net was 362 k characters; base64 float16 is 111 k
+  and changes outputs by ~1e-4 (max 4e-3).
+
+**Where things are**: code in `tools/nn/` (`collect.py` rollouts + logging, `plans.py` job lists/track splits, `run.py` CLI, `train.py` torch trainer,
+`build_bot.py`, `evalbot.py` closed-loop validation). Datasets and the game checkout used were scratch (not in the repo): round 0 = `run.py teacher`
+(~10 min on 12 cores, 2.6 M rows), each DAgger round = `run.py dagger` (~10 min, ~2.7 M rows), training 3-6 min on CPU. Shipped training recipe: r0 + 3 DAgger
+rounds (β = 0.1, 0, 0), 192x96, 48 epochs, `--under-brake 2 --over-throttle 1.5`, `--trouble-w 2` (sliding/off-asphalt rows weighted up).
+
+### Retrain on the minimum-curvature teacher (Dec 20 2026, H100)
+
+Why: after the racing-line / `GRIP_USE` 0.88 / traction-control / rain-margin changes (section 5) the shipped net was ~5 % slower than its
+teacher (Classic 66.7 s vs 63.1 s) and had no rain margin. Retrained on the current teacher, on a rented 1x H100 box (26 cores), in about 4 h of
+wall time including ~16 trained variants. Final numbers: README "Neural net".
+
+**What had to change in the template** (otherwise the student cannot imitate the new teacher):
+- features 63 → 95: wetness; the racing line's curvature at the 22 lookahead points and 8 line offsets (relative to the car); the
+  pure-pursuit steer on that line as a helper input; the physics speed envelope now runs over the *line's* curvature with `GRIP_USE` 0.88, the
+  thermal derate and the wet derate. `setup()` builds the same minimum-curvature line as the teacher (copied solver, numpy).
+- pre-emptive traction control (slip-angle throttle fade) is applied by the bot, so throttle labels are divided by `tc_factor(me)`
+  when collected (like the slide steer term). The brake cap uses the line's curvature.
+- `collect.py`: scripted rain cells per job (`spec["rain"] = [start_s, duration_s, peak]`, rules switched to "race" - same as `BENCH_RAIN`),
+  `session.laps_total` injected like `bench.py` does (no race director in the harness, so the teacher would pit on the last lap), dry
+  and rain variants of every job kind in `plans.py`.
+
+**What was measured** (60 held-out tracks; teacher: solo 15346, 5-car 59173, mixed 49599 (85 coll), stints 7942, rain-solo 17826 s):
+
+| variant | solo | 5-car | rain solo | notes |
+|---|---|---|---|---|
+| a0: 192-96, r0 only, 48 ep, asym loss | 15444 (+0.64 %) | 59635 | 17886 | mixed 49935 / 54 coll, stints 7993 |
+| a1: + DAgger round 1 (beta 0.1) | 15508 | 59750 | 17879 | |
+| a2: + DAgger round 2 | 15563 | 59959 (4 coll) | 17877 | slower again |
+| b1: 256-96, r0+d1, 64 ep | 15491 | 59766 | 17868 | mixed 49838 / 78 coll |
+| b1-192-e96: 192-96, 96 ep | 15558 | 59920 | 17862 | cleanest (0.3 s / 0.5 s off) but slowest |
+| m1: 256-96, loss 1.3 / 1.2, r0+d1 | 15457 | 59662 | 17868 | mixed 49707 / 65 coll, stints 7983 |
+| s2: 256-96, symmetric loss, r0+d1+d2 | 15412 | 59425 (0 coll) | 17886 | mixed 49774 / 87 coll, stints 8004 |
+| **sd1** (shipped): same recipe, seed 1 | **15357 (+0.07 %)** | 59255 (6 coll) | 17871 | mixed 49566 / 82 coll, stints 7945 |
+| sd2 / sd3: same recipe, seeds 2 / 3 | 15381 / 15564 | 59393 / 59924 (4 / 5 coll) | 17874 / 17890 | |
+
+- Pace of the clone is limited by the loss, not the capacity: asymmetric weights (`--under-brake 2 --over-throttle 1.5`, the old recipe)
+  taught it to brake early and cost ~0.5 %; a symmetric loss got within 0.1-0.4 % of the teacher.
+- DAgger did *not* improve closed-loop pace this time (a0 → a1 → a2: +0.64 → +1.06 → +1.4 % solo), it only traded speed for a little less
+  off-track time; with the minimum-curvature line the round-0 student already drives the held-out tracks without collisions. d2 data
+  (states visited by a1) hurt more than it helped in the asymmetric variants; the final recipe still uses r0+d1+d2 because that was the best
+  symmetric-loss result (s2/sd1), but the difference to r0+d1 was not isolated.
+- **Seed variance is as large as any recipe change**: four seeds of the identical recipe gave solo 15357-15564 s (1.3 %) and race
+  off-track 3-33 s. Pick among seeds on the validation tracks (what was done), then run the benchmark seeds once.
+- Pooled selection score on the val tracks (finish time + 5 s per track-limit hit + 10 s per collision, solo + 5-car + mixed + stints + rain
+  solo): teacher 150986, sd1 151204 (+0.14 %), m1 151587, s2 151706.
+- Light/short rain is its weak spot (100 s + 240 s, peak 0.6: 28.7 s off-track, 9 track-limit hits over 6 tracks x 20 laps vs 0 for the teacher).
+  More weight on rain-transition rows, or a rain-specific margin feature, is the obvious next step.
+
+**Box / harness traps** (all hit once; see also the memory notes for this repo):
+- The box has Python 3.10: `ProcessPoolExecutor(max_tasks_per_child=)` needs 3.11. `bench.pmap` / `collect.run_plan` now use `multiprocessing.Pool`.
+- 25 rollout processes x 26 BLAS threads = load average 134 and a stalled collection. `OMP_NUM_THREADS=1` fixes it.
+- Shell quoting through ssh+tmux: `~` inside quotes is not expanded (`train.py` now expands it), `${S}` in a double-quoted tmux command is expanded
+  by the ssh shell (three trainings wrote the same file), and `tmux has-session -t fin` matches a session named `fin2` (a waiter waited on itself).
+  Put loops in script files and give sessions names that are not prefixes of each other.
+- The box is shared with other jobs of the user (texture training showed up mid-run): CPU work ran under `nice -n 10`.
+
+**Next candidates**: rain transitions (above); slide rate / track discipline in the 5-car suite (a teacher with a little more margin, or more
+weight on trouble rows); overtaking (neither bot has it); real quali; confirming the 200+ km/h second-to-last-corner speed on the site's own map.

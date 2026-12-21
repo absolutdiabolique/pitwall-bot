@@ -2,7 +2,7 @@
 
 Control-policy bots for [PITWALL](https://github.com/siddharthahiremath/pitwall), a bot-racing game with a physics-based `drive(state) -> dict` / `setup(ctx) -> levels` API (targeting API v3).
 
-This repo contains the bot source only — not the game/server itself.
+This repo contains the bot source and a benchmark harness (`tools/bench.py`) — not the game/server itself.
 
 ## Bots
 
@@ -10,19 +10,98 @@ This repo contains the bot source only — not the game/server itself.
 
 A pure-pursuit style controller built around a precomputed whole-lap racing line:
 
-- On `setup()`, builds a Tikhonov-regularized smoothing of a curvature-proportional heuristic target around the **entire closed lap** at once (a direct curvature-cancelling solve is ill-posed on a closed loop — total signed curvature around any simple closed curve is a fixed topological invariant, so "cancel curvature everywhere" has no solution; smoothing a feasible target instead is well-posed).
+- On `setup()`, builds a **minimum-curvature racing line** around the entire closed lap: a box-constrained least-squares solve for the lateral offset that minimises summed squared path curvature (linearised, projected Gauss-Seidel, ~0.05 s), kept 1 m inside the white line (the sim gives kerb grip, x0.92, once the car centre passes it). This replaced an earlier curvature-proportional heuristic line that turned out to barely reduce curvature versus the centreline (see `notes.md` §5, item 7). The old heuristic line (Tikhonov-smoothed, because a direct curvature-cancelling solve is ill-posed on a closed loop) stays as the fallback if the solve fails or comes out worse.
 - Uses the precomputed line's curvature for a lookahead braking pass, and the precomputed lateral offset for steering, instead of a purely reactive window.
 - Exploits API v3 physics: tyre thermal/load-weighted grip, wake/drafting-aware downforce and drag, per-wheel brake bias, and ERS thermal-limit gating.
-- Validated in solo quali and multi-car (`race_tools`) safety checks with zero added collisions/damage versus the baseline heuristic bot.
+- **Robustness pass (Dec 2026)**, all measured with `tools/bench.py`: overspeed-aware brake cap (no more coasting into hairpins), Gipps-style car following instead of step-change dodging, slide-aware corner planning, and tyre management (grip-use eases off as tyres overheat; pits on lost grip, not just wear), a **rain margin** (grip-use eases off with local wetness, so the car stops sliding off while the track is still getting wetter), the **minimum-curvature line** above (every corner is taken on a wider radius: slowest corner speeds street/13 67 → 84, technical/12 78 → 91, power/11 110 → 120, Classic 121 → 129 km/h), and a **pre-emptive traction control** (throttle fades from 3° of slip angle, instead of waiting for the sim to flag a slide). `GRIP_USE` went 0.98 → 0.88 with the wider line: that is the clean point, and lap time barely moves between 0.98 and 0.90. See `notes.md` §5 for the diagnosis.
 
-### `bots/neural_net_v3.py` — behavior-cloned neural net
+Benchmark, original → current (21 tracks: Classic + 4 seeds each of power/technical/street/flowing/mixed; dry):
 
-A from-scratch, pure-Python (no numpy/sklearn at runtime) 59→64→32→3 tanh-MLP control policy (6,019 parameters), trained via behavior cloning on ~51k (feature, action) samples logged from `optimal_line_v3.py` across 12 races on 6 procedurally-generated track types.
+| Suite | Collisions | Off-track | Time |
+|---|---|---|---|
+| Solo, 4 laps | 9 → 0 | 206 s → 0 | summed mean lap −11.7 % |
+| 5 identical cars, 3 laps | 87 → 0 | 945 s → 0 | −9.2 % |
+| 8-car field with `examples/` v1/v2/v3 bots, 3 laps | 285 → 20 | 2201 s → 63 s | −16.1 % |
+| Solo 20-lap stints (10 tracks) | 96 → 0 | 1567 s → 0 | −15.2 % |
 
-- Fit quality: R² ≈ 0.99 (steer), 0.985 (throttle), 0.965 (brake) against the teacher.
-- Solo pace closely matches the teacher bot.
-- **Known limitation:** the 59-dim input has no explicit nearby-car relative-position/speed features (only indirect lidar-style hits), so it has not reliably learned traffic avoidance — multi-car safety testing showed collisions. Treat this one as a proof-of-concept, not race-ready.
+Rain, original → current (20-lap solo stints on 6 tracks: Classic, power/11, technical/12, flowing/14, street/13, mixed/15; one scripted rain cell, `BENCH_RAIN=start,duration,peak`; the bot picks inters/wets itself):
+
+| Rain cell | Track-limit hits (+5 s each) | Collisions | Summed finish time |
+|---|---|---|---|
+| 300 s + 420 s, peak 0.9 | 280 → 1 | 93 → 0 | −40 % |
+| from the start, 900 s, peak 1.0 | 411 → 1 | 148 → 0 | −36 % (original: 1 DNF) |
+| 600 s + 200 s, peak 0.5 | 133 → 0 | 35 → 0 | −23 % |
+| 100 s + 240 s, peak 0.6 | 169 → 0 | 46 → 0 | −26 % |
+
+Overtaking was measured rather than assumed (`tools/bench.py pass`: the candidate starts **last** behind five slower or equal-pace copies of our own bot, or behind the `examples/` bots, 4 laps, 21 tracks): it finishes first on all 21 tracks in every variant with zero contact, so slipstream plus the racing line already do the passing against slower cars. What this does *not* show is behaviour against a rival of equal or better pace that defends its line; there is no explicit overtaking logic.
+
+Classic best lap: 63.1 s (original 65.6 s). Known gaps: no explicit overtaking or defending (see above); in the heaviest rain (wet from lap 1) ~11 s off-track and one excursion remain over the 6-track set; real qualifying sessions were not benchmarked (`GRIP_USE_QUALI` was scaled with the race value, 1.00 → 0.90, but is untested). In the 8-car mixed field the remaining contacts are mostly other bots' wrecks.
+
+### `bots/neural_net_v3.py` — behavior-cloned neural net (retrained on the current teacher, Dec 20 2026, H100)
+
+A 95 → 256 → 96 → 3 tanh MLP with a linear input→output skip (49.8 k parameters) imitating `optimal_line_v3.py`'s steer / throttle / brake. The forward pass is pure Python (numpy is used only in `setup()` to build the same minimum-curvature line as the teacher and for two `np.interp` lookups per tick). The weights are embedded as base64 float16 because the game rejects bot scripts over 200 000 characters (the bot is ~170 k). Everything that is not the control decision (setup, tyre choice, pit rule incl. tyre-only-grip, DRS, ERS, brake bias, pit-lane autopilot) is shared with the teacher and not learned.
+
+- **Inputs** (`extract_features` in `tools/nn/bot_template.py`): 16 ego/tyre values (incl. local wetness); 22 signed centreline curvatures ahead (10 m steps to 160 m, then every 50 m to 400 m) **and the same 22 for the racing line**; 8 racing-line lateral offsets 6-100 m ahead (relative to the car); the teacher's pure-pursuit steer on that line (a helper input); 3 physics speed-headroom values (friction-circle corner-speed + braking envelope over the *line's* curvature, with the teacher's `GRIP_USE` 0.88, thermal and wet derates) plus 4 "pedal law on that envelope" helpers; for the nearest 3 cars ahead in the lane corridor `track_gap`, nearness, lateral-offset difference, closing speed, `rel_x`, `rel_y`; and the Gipps safe-speed headroom for cars in my lane. **No lidar** (see below). The post-net steps shared with the teacher are the overspeed-scaled brake cap, the slide recovery (`+0.08*v_lat`) and the pre-emptive traction control; labels are collected without the two throttle/steer terms the bot re-applies (`tc_factor`).
+- **Training data**: teacher demonstrations on 150 generated tracks (seeds 100-129 of power/technical/street/flowing/mixed) + Classic - solo, 5-car, mixed fields with the `examples/` bots, 20-lap stints through tyre wear and pit stops, steering-noise-perturbed teacher runs (labels stay clean), **and the same jobs again under a scripted rain cell** (wet from the start up to a mid-race shower; ~40 % of the states) - 4.3 M states; then two DAgger rounds (the student drives, the teacher relabels every state it visits; 4.0 M + 4.2 M states). Validation is **by track**: seeds 200-211 never appear in any dataset and were used to pick epochs, loss and the training seed. The 21 benchmark tracks (seeds 11-45) and a second never-used set of 30 tracks (seeds 300-305) were run once, for the numbers below.
+- **Recipe that shipped**: all three datasets, 64 epochs, 256-96, *symmetric* loss (`--under-brake 1 --over-throttle 1 --trouble-w 2`), best of 4 training seeds on the validation tracks (the seeds alone spread solo time by 1.3 % and off-track time from 3 to 33 s). Data collection ~25-35 min per round on the box's 25 cores, training ~5 min on the H100 (the whole dataset sits on the GPU).
+- **Result** vs the current teacher, on the 21 benchmark tracks (dry, finish time summed over scored cars; both measured with `tools/nn/evalbot.py --tracks bench` on the same game checkout):
+
+| Suite | teacher `optimal_line_v3` | **this NN** |
+|---|---|---|
+| Solo, 4 laps | 5555 s, 0 coll, 0 s off | 5568 s (+0.2 %), **0 coll, 0 s off** |
+| 5 identical cars, 3 laps | 21404 s, 0 / 0 s | 21450 s (+0.2 %), **0 / 0 s** |
+| 8-car field (`examples/` template, apex, v3, v2), 3 laps | 17975 s, 15 coll, 37 s off, 8 exc | 18039 s (+0.4 %), 18 coll, 55 s off, 13 exc, 1 tow |
+| Solo 20-lap stints (6 tracks) | 8273 s, 0 / 0 s | 8326 s (+0.6 %), 0 / 0 s |
+
+  Classic best lap 62.98 s (teacher 63.06 s; the previous network was 66.7 s). On the 30 never-used tracks (seeds 300-305): solo +0.2 % (7749 vs 7736 s, 1.4 s off-track), 5-car +0.2 % (0 coll, 0 s), mixed field -0.04 % (20 coll vs the teacher's 34), stints -0.2 %. On the 60 validation tracks: solo +0.07 %, 5-car +0.14 % (6 collisions vs 0), mixed -0.07 %, stints +0.04 %. The previous network was about 5 % slower than this teacher and had no rain margin.
+  Rain, 20-lap stints on 6 tracks (Classic, street/13, technical/22, power/11, flowing/14, mixed/25), teacher → NN, collisions 0 → 0 in every cell:
+
+| Rain cell | teacher | NN |
+|---|---|---|
+| 300 s + 420 s, peak 0.9 | 9691 s, 17.6 s off, 1 exc | 9648 s (-0.4 %), 0 s off |
+| from the start, 900 s, peak 1.0 | 10495 s, 11.5 s off, 1 exc | 10502 s (+0.1 %), 13.2 s off, 2 exc |
+| 600 s + 200 s, peak 0.5 | 8542 s, 0 s off | 8603 s (+0.7 %), 13.6 s off, 3 exc |
+| 100 s + 240 s, peak 0.6 | 8949 s, 0 s off | 9055 s (+1.2 %), 28.7 s off, 9 exc |
+
+- **Known limits**: in light, short rain (peak 0.5-0.6) it still drifts off-track now and then (3 and 9 track-limit hits over 6 tracks x 20 laps, vs 0 for the teacher), i.e. it handles the rain *transitions* a little worse than the hand-coded margin. The 5-car suite on the validation tracks had 6 collisions (teacher 0); across the ~16 variants trained for this retrain that suite ranged from 0 to 8 collisions, so read it as a real but noisy weakness. It inherits the teacher's gaps (no explicit overtaking; real qualifying not validated); `state["cars"]` fields (`track_gap`, `lateral_offset`, `speed`, `rel_x`, `rel_y`, `in_pit`, `ghost`) must be present; the physics helper inputs read `me["wheels"]`, `optimum_temp`, `surface`, `wetness` and `params`, so a game version that changes those needs a retrain. The learned part is a *clone*: it does not out-drive the teacher (it matches it to within ~0.5 % here), so any improvement in pace has to come from the teacher first, then a retrain.
+- **Rebuilding / retraining**: see "Neural-net pipeline" below. The 63-input network that imitated the *previous* teacher is not kept; the 12-race network is `bots/neural_net_v3_legacy.py`.
 
 ## Non-learned parts
 
 Both bots share non-control logic (tyre pick, pit strategy, DRS/ERS/brake-bias heuristics) that isn't learned — only the core steer/throttle/brake decision differs between them.
+
+## Benchmarking
+
+`tools/bench.py` runs bots in-process against the real game simulation (deterministic, ~25 s for a 21-track sweep on a 12-core Mac). It needs a checkout of the game repo and a Python 3.10+ with numpy:
+
+```bash
+export PITWALL_GAME=~/src/pitwall          # checkout of siddharthahiremath/pitwall (API v3)
+python tools/bench.py solo  bots/optimal_line_v3.py --laps 4
+python tools/bench.py race  bots/optimal_line_v3.py --cars 5
+python tools/bench.py mixed bots/optimal_line_v3.py examples/template.py examples/apex.py examples/v3_template.py --cars 8
+python tools/bench.py solo  bots/optimal_line_v3.py --laps 20 --tracks classic/0,street/13   # tyre stints
+python tools/bench.py pass  bots/optimal_line_v3.py examples/template.py examples/comet.py --cars 6 --laps 4   # candidate starts last; reports finishing rank
+BENCH_RAIN=300,420,0.9 python tools/bench.py solo bots/optimal_line_v3.py --laps 20 --tracks classic/0,street/13   # one rain cell (start s, duration s, peak)
+```
+
+It reports collisions, off-track time, track-limit excursions (each is a +5 s penalty in a real race), tow-truck recoveries and lap/finish times, per track and in total. Changes to a bot should be compared before/after on all three modes plus a long stint — solo laps on Classic alone hide most of the failure modes (see `notes.md` §5).
+
+## Neural-net pipeline (`tools/nn/`)
+
+Everything runs in-process against the real game (like `tools/bench.py`), one fresh process per job. Needs `PITWALL_GAME`, numpy, and torch (training only; it uses CUDA when there is one and keeps the whole dataset on the GPU). Works on Python 3.10+ (`bench.pmap` / `collect.run_plan` use `multiprocessing.Pool(maxtasksperchild=1)`, because `ProcessPoolExecutor(max_tasks_per_child=)` is 3.11+). On a many-core box `export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`, or every rollout process starts one BLAS thread per core and collection stalls.
+
+```bash
+export PITWALL_GAME=~/src/pitwall OMP_NUM_THREADS=1
+python tools/nn/run.py teacher --out data/r0 -j 25   # round 0: teacher demos, dry + rain, 150 train tracks + Classic (1135 jobs, ~25 min on 25 cores)
+python tools/nn/run.py valdata --out data/val        # teacher data on held-out tracks, for the validation loss only
+python tools/nn/train.py --data data/r0 --val data/val --hidden 192 96 --epochs 48 --out w/m0.json      # ~3 min on an H100
+python tools/nn/build_bot.py w/m0.json -o w/m0_bot.py                    # template + weights -> a bot file
+python tools/nn/run.py dagger --student w/m0_bot.py --beta 0.1 --out data/d1 -j 25   # student drives, teacher relabels (~30 min)
+python tools/nn/train.py --data data/r0 data/d1 data/d2 --val data/val --hidden 256 96 --epochs 64 \
+       --under-brake 1 --over-throttle 1 --trouble-w 2 --seed 1 --out w/m2.json     # the shipped recipe (3 seeds, pick on val)
+python tools/nn/evalbot.py w/m2_bot.py --tracks val --suites solo race mixed stint   # closed-loop, 60 held-out tracks
+BENCH_RAIN=60,300,0.9 python tools/nn/evalbot.py w/m2_bot.py --tracks val --suites solo   # the same under rain
+python tools/nn/evalbot.py w/m2_bot.py --tracks bench --suites solo race mixed stint     # final numbers only (21 benchmark tracks)
+```
+
+`bot_template.py` is the bot minus its weights (edit features/post-processing there, never in `bots/neural_net_v3.py`); `collect.py` logs `extract_features()` from that same file, so training and runtime features cannot drift. `tools/nn/weights/neural_net_v3.json` holds the shipped weights (`build_bot.py` turns it into `bots/neural_net_v3.py`). Never `Read` weight files into an LLM conversation. When the *teacher* changes (line, `GRIP_USE`, traction control, rain margin), the template's copies of those constants and of the line solve must change with it, and the net must be retrained - the previous network silently went 5 % slower than its teacher after the minimum-curvature line. See `notes.md` §6 for what mattered and what did not.

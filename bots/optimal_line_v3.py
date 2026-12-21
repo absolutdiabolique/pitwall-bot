@@ -31,6 +31,23 @@ estimator already uses, just live and grip/condition-aware, over this precompute
 instead of the raw centerline's - so it also accounts for traction-limited corner exits, which the old
 backward-only pass never did. Falls back to the old reactive-offset logic if any of this fails to come
 together for a given track (see the try/except in setup()) rather than risk driving on a broken line.
+
+Robustness pass (Dec 2026), found with tools/bench.py on 21 tracks (Classic + 4 seeds of each generated type), solo
+and in traffic - none of it needed new physics, just fixing places where the bot fought the sim:
+- Pedal brake cap had a hard zero floor, so lateral demand at the grip limit meant "no braking at all" and the car
+  coasted into tight corners (the planner's own pass floors the same term at 15%). Now floored by overspeed.
+- The +/-5.5 m step "dodge" around cars ahead overshot the track edge at speed and cascaded down the pack (and a
+  slid-out car became the next car's obstacle). Replaced by a Gipps-style safe-speed car-following rule; no dodging.
+- While sliding the sim cuts grip by 20% (kinetic_grip); the corner planner now plans with that too.
+- Tyres: driving at 98% of grip pins tyre usage near 1.0, so tight tracks cooked the tyres to the 170 degC cap in ~3
+  laps. Corner grip-use now eases off as the hottest tyre passes its compound's optimum (not in quali), and the bot
+  pits when tyre-only grip falls below PIT_GRIP_FACTOR instead of waiting for wear alone.
+- Racing line: the old heuristic line was within 0.5% of the centreline's curvature and used only +-5.7 of 7.5 m, so
+  corners were driven at ~centreline radius. setup() now solves a box-constrained minimum-curvature line (see
+  _min_curv_offsets, LINE_MINCURV): slowest corners +8..+17 km/h, Classic best lap 66.1 -> 63.1 s, all suites
+  3-5% faster. It needs GRIP_USE 0.88 (not 0.98) and a pre-emptive slip-based throttle fade (TC_*) to stay on the road.
+- Rain: driving at 98% of the (already wet-reduced) grip leaves no margin while the track is still getting wetter,
+  and the first slide is unrecoverable. Corner grip-use now eases off with local wetness (WET_DERATE/WET_SPAN).
 """
 API = 3
 
@@ -40,20 +57,66 @@ import numpy as np
 
 # ---- tuning knobs (ported from the v2 bot; re-validate against this sim's own physics/track set before
 # trusting these numbers the way the v2 ones were - see tests/sim/race_tools for how to) ----
-GRIP_USE = 0.98       # fraction of the grip limit to drive at (re-tuned against this sim: see commit notes)
+GRIP_USE = 0.88       # fraction of the grip limit to drive at. 0.98 on the old (near-centreline) line; the wider
+                      # minimum-curvature line carries far more speed, and tracking it at the limit slides: 0.98..0.90 leave
+                      # 3-20 excursions on 21 tracks, 0.88 and below are clean (and lap time barely moves 0.98 -> 0.90)
 BRAKE_USE = 0.88      # fraction of grip to plan braking with
 LINE_GAIN = 400.0     # how hard to cut toward the apex (0 = drive the centerline)
 ERS_DEPLOY_SOC = 0.08  # keep a reserve; stop deploying below this charge
 ERS_TEMP_MARGIN = 2.0  # stop deploying this many degrees before the thermal taper (56 degC) starts biting
 DOWNFORCE_FLOOR = 6    # minimum downforce level setup() will consider (see setup())
+# A/B switch: set to a dict of levels (cost <= 60, e.g. {"downforce": 10, "drag": 8, "battery": 0, "tyres": 0,
+# "weight": 0}) to skip the setup search and run exactly that car. None = let setup() choose per track.
+# In the local benchmark, 7 very different splits (downforce 8-10, drag 4-8, battery 0, tyres 0-6) all landed within
+# 0.7% of the searched setup on 21 tracks (see notes.md section 5), so this exists to test the real site, not because
+# the benchmark says it is faster.
+FORCE_SETUP = None
 STRAIGHT_K = 1.0 / 700.0  # |curvature| below this counts as "straight" for ERS/DRS/setup search
 BIAS_GAIN = 0.003      # deg C of front-rear temp gap -> brake_bias shift (clamped 0.35-0.65 by the server anyway)
+
+# ---- robustness knobs (all found and tuned with a multi-track / multi-car benchmark, see notes.md section 5) ----
+# Pedal friction-circle cap. brake_cap used to collapse to exactly 0 whenever lateral demand reached the grip limit,
+# so a car that arrived a little hot at a tight corner coasted into it instead of braking (street/technical tracks:
+# slides, grass, tow-trucks). The planner's own braking pass already floors that term at 15%; the pedal now floors it
+# too, scaled by how far over its target speed the car is (0 when on target, so clean laps are unaffected).
+BRAKE_FLOOR = 0.0
+BRAKE_FLOOR_OVER_GAIN = 2.0   # extra floor per unit of fractional overspeed
+BRAKE_FLOOR_MAX = 0.6
+KINETIC_GRIP = 0.80    # server grip multiplier while sliding; used if the params dict doesn't carry it
+
+# Car following (replaces the old +/-5.5 m step-change "dodge", which overshot the track edge at speed and took the
+# whole pack onto the grass in a chain reaction). Gipps-style safe speed: always able to stop behind a leader that
+# brakes at FOLLOW_DECEL after our FOLLOW_TAU reaction delay.
+CAR_LENGTH = 5.6
+FOLLOW_DECEL = 24.0    # m/s^2 we assume the leader can brake at
+FOLLOW_TAU = 0.25      # s
+FOLLOW_STANDSTILL_GAP = 2.0   # m, bumper to bumper
+FOLLOW_LANE = 2.6      # m of lateral separation (centre to centre) below which a car counts as "in my lane"
+FOLLOW_RANGE = 100.0   # m of track ahead considered
+
+# Tyre management. Driving every corner at 98% of grip pins tyre usage near 1.0 and heat scales with usage squared,
+# so on tight tracks the tyres reach the 170 degC cap in ~3 laps (optimum is 86/94/101 for soft/medium/hard), grip
+# collapses and wear accelerates with heat. Two cheap fixes: ease the corner grip-use off as the hottest tyre climbs
+# past its optimum, and pit on actual lost grip rather than on wear alone.
+TYRE_OPT_TEMP = {"soft": 86.0, "medium": 94.0, "hard": 101.0, "inter": 75.0, "wet": 65.0}
+THERMAL_DERATE = 0.25  # grip_use reduction at full thermal excess
+THERMAL_ONSET = 8.0    # degC over the compound's optimum before derating starts
+THERMAL_SPAN = 40.0    # further degC to reach the full derate
+
+# Rain. tyre_grip_factor already includes the wet grip loss, but driving at 98% of *that* leaves no margin while the
+# track is still getting wetter each lap and a 4 m/s sideways drift flips the sim into "sliding" (grip x0.8, a cliff the
+# bot then can't recover from). A grip-use margin that grows with local wetness fixes it: in 4 different rain profiles on
+# 6 tracks, track-limit hits went 75/44/17/7 -> 2/0/1/1 and total time fell 2-12%. (Capping steering instead was tried
+# and is far worse: the car just understeers off.)
+WET_DERATE = 0.20      # grip_use reduction at full effect
+WET_SPAN = 0.40        # local wetness (0..1) at which the full derate is reached
+PIT_GRIP_FACTOR = 0.80  # pit (dry, not in the last 2 laps) when tyre-only grip (compound x wear x thermal) falls below this
 
 # Quali is a lone flying lap (no traffic) and only the grid slot is at stake - a spin just costs that lap, not
 # the car. Pushed past the baseline on the v2 bot (verified against that sim over many seeds): wide/sweeping
 # corners take noticeably more grip demand with zero wall contact and a clear lap-time gain; tight corners just
 # slide without going faster. Carried over as a starting point - re-validate against this sim's own tracks.
-GRIP_USE_QUALI = 1.00
+GRIP_USE_QUALI = 0.90   # was 1.00 on the old line; keep the same small step over GRIP_USE
 BRAKE_USE_QUALI = 1.00
 AGGRESSIVE_QUALI_TYPES = ("power", "flowing", "mixed")
 
@@ -74,6 +137,22 @@ OPT_K = None     # (N,) the resulting path's own curvature at each grid point (n
 LINE_WINDOW_M = 25.0   # how far ahead each grid point looks when building its curvature-proportional target
 LINE_SMOOTH = 4.0      # Tikhonov smoothing strength (higher = straighter/earlier-anticipating line)
 LINE_POINTS = 300
+# Minimum-curvature line. The curvature-proportional heuristic below barely reduces curvature versus the centreline
+# (sum k^2 within 0.5% of it on Classic; tightest corner radius 49 m vs 51 m) and only used +-5.7 of the 7.5 m
+# half-width, so every corner was driven at close to its centreline radius. A box-constrained minimum-curvature
+# solve (linearised, projected Gauss-Seidel, ~0.5 s) lets the car use the whole road: tightest Classic corner 67 m,
+# slowest corners +14..25 km/h in the lap model. The line is kept LINE_EDGE_MARGIN inside the white line because the
+# sim gives the car "kerb" grip (x0.92) as soon as its centre is past it.
+LINE_MINCURV = True
+LINE_EDGE_MARGIN = 1.0   # m between the car centre and the white line at the widest point of the line
+MINCURV_SWEEPS = 300
+MINCURV_SMOOTH = 0.0     # weight of a lateral-movement penalty (sum of squared steps of n) added to the curvature cost
+# Pre-emptive traction control: a car crabbing sideways at several degrees of slip with the throttle pinned is about to
+# become a slide (and the sim only reports "sliding" once it already has). Throttle is faded from 1x at TC_ONSET_DEG
+# of slip angle to TC_MIN x at TC_ONSET_DEG + TC_SPAN_DEG. Brake is untouched.
+TC_ONSET_DEG = 3.0
+TC_SPAN_DEG = 2.5
+TC_MIN = 0.2
 
 
 def init(track, params):
@@ -226,7 +305,43 @@ def _build_line(track, car_half_width):
 
     nx, ny = -np.sin(heading), np.cos(heading)
     k_path = _curvature_3pt(cx + n * nx, cy + n * ny)
+    if LINE_MINCURV:
+        try:
+            w = max(1.0, track.get("half_width", 7.5) - LINE_EDGE_MARGIN)
+            n_m = _min_curv_offsets(cx, cy, nx, ny, w, MINCURV_SWEEPS, MINCURV_SMOOTH)
+            k_m = _curvature_3pt(cx + n_m * nx, cy + n_m * ny)
+            if np.all(np.isfinite(k_m)) and np.sum(k_m * k_m) <= np.sum(k_path * k_path):   # never worse than the old line
+                return s_grid, n_m, k_m
+        except Exception:
+            pass
     return s_grid, n, k_path
+
+
+def _min_curv_offsets(cx, cy, nx, ny, w, sweeps, smooth=0.0):
+    """Offsets n (+left) minimising the summed squared curvature of the closed path c + n*N, |n| <= w.
+    Curvature_i ~ N_i . (p[i-1] - 2 p[i] + p[i+1]) / ds^2 is linear in n, so this is a box-constrained least squares,
+    solved by projected Gauss-Seidel (monotone, so it can only improve on n = 0, the centreline)."""
+    N = len(cx)
+    idx = np.arange(N)
+    D = np.zeros((N, N))
+    D[idx, (idx - 1) % N] = 1.0
+    D[idx, idx] = -2.0
+    D[idx, (idx + 1) % N] = 1.0
+    r0 = nx * (D @ cx) + ny * (D @ cy)
+    M = D * (np.outer(nx, nx) + np.outer(ny, ny))
+    H = M.T @ M
+    if smooth > 0.0:
+        F = np.zeros((N, N))
+        F[idx, idx] = -1.0
+        F[idx, (idx + 1) % N] = 1.0
+        H = H + smooth * (F.T @ F)
+    g = M.T @ r0
+    hd = np.diag(H) + 1e-9
+    n = np.zeros(N)
+    for _ in range(sweeps):
+        for i in range(N):
+            n[i] = min(w, max(-w, n[i] - (g[i] + H[i] @ n) / hd[i]))
+    return n
 
 
 def setup(ctx):
@@ -267,6 +382,8 @@ def setup(ctx):
                         if best is None or lap < best[0]:
                             best = (lap, {"downforce": D, "drag": R, "battery": B, "tyres": T, "weight": W})
         levels = best[1] if best else {"downforce": 6, "drag": 4, "battery": 5, "tyres": 5, "weight": 3}
+    if FORCE_SETUP is not None:
+        levels = {k: int(FORCE_SETUP.get(k, 5)) for k in ("downforce", "drag", "battery", "tyres", "weight")}
     assert _stat_cost(levels.values()) <= 60.0 + 1e-6
     SETUP_K_DOWN, SETUP_K_DRAG, SETUP_MASS = _effects(
         levels["downforce"], levels["drag"], levels["battery"], levels["weight"], base_k_down, base_k_drag)
@@ -362,6 +479,12 @@ def drive(state):
     grip_use = GRIP_USE_QUALI if quali_push else GRIP_USE
     brake_use = BRAKE_USE_QUALI if quali_push else BRAKE_USE
     wake = me.get("wake", 0.0)
+    grip_use -= WET_DERATE * min(1.0, me.get("wetness", 0.0) / WET_SPAN)   # applies in quali too: a damp lap still crashes
+    wheels = me.get("wheels")
+    if wheels and not in_quali:     # a lone push lap has no stint to save the tyres for
+        hottest = max(w.get("temp", 0.0) for w in wheels.values())
+        excess = (hottest - TYRE_OPT_TEMP.get(me.get("tyre"), 94.0) - THERMAL_ONSET) / THERMAL_SPAN
+        grip_use -= THERMAL_DERATE * max(0.0, min(1.0, excess))
 
     session = state.get("session") or {}
     laps_total = session.get("laps_total")
@@ -383,6 +506,8 @@ def drive(state):
     # ---------- target speed: corner limits, then a converged braking+traction pass over the
     # precomputed line's own curvature (falls back to the old centerline-only backward pass if setup()
     # didn't manage to build a line for this track) ----------
+    if me["sliding"]:
+        gf *= P.get("kinetic_grip", KINETIC_GRIP)   # the sim drops grip by 20% in a slide; plan with what we really have
     mu = P["mu"] * gf
     k_down = (SETUP_K_DOWN if SETUP_K_DOWN is not None else P["k_down"]) * (1 - 0.18 * wake)
     k_drag = SETUP_K_DRAG if SETUP_K_DRAG is not None else P["k_drag"]
@@ -428,16 +553,19 @@ def drive(state):
         k_here = max((p["curvature"] for p in ahead[i:i + 4]), key=abs)
         offset = max(-5.0, min(5.0, k_here * LINE_GAIN))
 
+    my_lat = me.get("lateral_offset", 0.0)
     for o in state["cars"]:
         if o["in_pit"] or o["ghost"]:
             continue
-        if 0 < o["rel_x"] < 40 and abs(o["rel_y"]) < 4.0:
-            closing = v - o["speed"]
-            if closing > -1:
-                side = 1 if o["lateral_offset"] < 0 else -1
-                offset = max(-5.5, min(5.5, o["lateral_offset"] + side * 4.2))
-            if o["rel_x"] < 14 and abs(o["rel_y"]) < 2.4:
-                target = min(target, o["speed"] - 1.0)
+        # nobody to dodge around any more (see FOLLOW_* above): stay on the line and keep a safe gap instead
+        if 0 < o["rel_x"] < 14 and abs(o["rel_y"]) < 2.4:
+            target = min(target, o["speed"] - 1.0)
+        gap_ahead = o.get("track_gap", 0.0)
+        if 0 < gap_ahead < FOLLOW_RANGE and abs(o["lateral_offset"] - my_lat) < FOLLOW_LANE:
+            bumper_gap = max(gap_ahead - CAR_LENGTH - FOLLOW_STANDSTILL_GAP, 0.0)
+            bt = FOLLOW_DECEL * FOLLOW_TAU
+            safe = -bt + math.sqrt(bt * bt + o["speed"] ** 2 + 2 * FOLLOW_DECEL * bumper_gap)
+            target = min(target, safe)
 
     tx += -math.sin(th) * offset
     ty += math.cos(th) * offset
@@ -463,8 +591,13 @@ def drive(state):
     grip = me["grip_now"]
     near_k = float(_circ_interp(OPT_S, OPT_K, [me["s"] + 10.0], TRACK_LEN)[0]) if OPT_K is not None else ahead[1]["curvature"]
     lat_need = v * v * abs(near_k)
-    brake_cap = math.sqrt(max(0.0, grip * grip - lat_need * lat_need)) / (P["brake_limit"] * grip + 1e-6)
+    overspeed = max(0.0, (v - target) / max(target, 1.0))
+    floor = min(BRAKE_FLOOR_MAX, BRAKE_FLOOR + BRAKE_FLOOR_OVER_GAIN * overspeed)
+    brake_cap = math.sqrt(max(floor * grip * grip, grip * grip - lat_need * lat_need)) / (P["brake_limit"] * grip + 1e-6)
     brake = min(brake, brake_cap * 0.95)
+    if not me["sliding"] and v > 10.0 and throttle > 0.0:
+        slip_deg = math.degrees(math.atan2(abs(me["v_lat"]), v))
+        throttle *= 1.0 - (1.0 - TC_MIN) * min(1.0, max(0.0, (slip_deg - TC_ONSET_DEG) / TC_SPAN_DEG))
     if me["sliding"]:
         steer += 0.08 * me["v_lat"]
         throttle, brake = min(throttle, 0.2), min(brake, 0.3)
@@ -496,7 +629,6 @@ def drive(state):
         ers = 0.0
 
     # ---------- brake bias: nudge away from whichever axle is hotter, so neither end cooks ----------
-    wheels = me.get("wheels")
     brake_bias = 0.5
     if wheels:
         front_t = (wheels.get("fl", {}).get("temp", 0) + wheels.get("fr", {}).get("temp", 0)) / 2
@@ -507,6 +639,14 @@ def drive(state):
     pit_wear = 0.82 if TRACK_TYPE in TIGHT_TYPES else 0.65
     pit = (me["tyre_wear"] > pit_wear or me["damage"] > 0.45
            or _tyre_wrong_for_conditions(me["tyre"], weather))
+    dry = (weather or {}).get("wetness", 0.0) < 0.15
+    if not pit and not in_quali and dry and wheels and (laps_left is None or laps_left > 2):
+        # tyre-only grip (compound x wear x thermal, load-weighted) - NOT tyre_grip_factor, which also folds in road
+        # grip / wetness: a green or damp track must never be able to send the car into the pits every lap.
+        # Cooked/worn tyres lose most of their grip long before wear itself reaches pit_wear.
+        load = sum(w.get("load", 0.0) for w in wheels.values()) or 1.0
+        rubber = sum(w.get("grip", 1.0) * w.get("load", 0.0) for w in wheels.values()) / load
+        pit = rubber < PIT_GRIP_FACTOR
 
     return {
         "throttle": throttle, "brake": brake, "steer": max(-1, min(1, steer)),

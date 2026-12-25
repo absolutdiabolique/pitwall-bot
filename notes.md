@@ -371,6 +371,9 @@ chaotic. Several single-run "improvements" vanished on repetition; compare at le
 
 **Known limits**
 - In short races through slow traffic it loses about 6 s on lap 1 against that bot, which barges through and takes the penalties; it is ahead once penalties count.
-- Fast tracks (flowing/24, flowing/34) are close: solo it is under 1 % quicker over 4 laps, and the race there is decided by traffic and the number of stops.
+- **Next thing to fix: running close behind other cars on fast tracks.** Solo it is quicker there too, but in a race it loses 0.5-1 s a lap in a pack while the other
+  bot gains from slipstream and DRS: lost flowing/24 over 50 laps and 5 of 8 unseen tracks over 20 laps. Not the number of stops: longer stints and tyre saving
+  were slower in total (3 stops 2584 s, 4 stops 2547 s on flowing/24). Suspects: grip held back near cars, the wake margin in the speed plan, the following cap.
+- `want_pit()` weighs a stop in the last 9 laps against finishing on worn tyres; without it, 20-lap races got a pointless second stop.
 - Rain tyres last only about 3 laps on tight tracks, so long wet races are mostly pit strategy.
 - Not tested on the live site, only in the game's own code (including its real bot process, `runner.py`).

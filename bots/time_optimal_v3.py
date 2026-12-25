@@ -817,6 +817,19 @@ def want_pit(me, ses, weather, laps_left):
         return laps_left is None or laps_left > 1
     if laps_left is not None and wear + rate * (laps_left - s) < PIT_WEAR + 0.05:
         return False                                        # these will last to the flag
+    if laps_left is not None and laps_left <= 9 and weather.get("wetness", 0.0) < 0.05 and me["tyre"] in ("soft", "medium", "hard"):
+        def laps(c, w, r, n):                               # time for n laps from wear w (worst wheel a bit ahead of the mean)
+            t = 0.0
+            while n > 0.0:
+                w += r * min(1.0, n)
+                q = 1.06 * w
+                t += min(1.0, n) * LINE["T"] * (WET_GRIP[c][0] * (1 - 0.16 * q if q < 0.75 else max(0.42, 0.88 - 1.7 * (q - 0.75)))) ** -LINE["gx"]
+                n -= 1.0
+            return t
+        n, new = laps_left - s, CAR["tyres"][0]
+        if wear + 1.05 * rate * n < 0.96 and laps(me["tyre"], wear, 1.05 * rate, n) < PIT_LOSS + laps(
+                new, 0.0, rate * wear_x(new, 0.0) / wear_x(me["tyre"], 0.0), n):
+            return False                                    # a stop this late costs more than finishing on worn tyres
     return wear + rate * (2.0 - s) > PIT_WEAR + (0.06 if me["tyre"] in ("inter", "wet") else 0.0)
 
 

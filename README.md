@@ -21,13 +21,16 @@ Measured on Dec 25 2026 with the tools below under race rules, against `optimal_
 | Test | `optimal_line_v3` | loganoe | **`time_optimal_v3`** |
 |---|---|---|---|
 | Solo, 4 laps, 21 tracks | 5611 s | 5213 s + 155 | **5032 s + 0** (faster than loganoe on all 21) |
-| Solo, 50 laps, 6 tracks | 19553 s | 19458 s + 135 | **17586 s + 0** |
+| Solo, 4 laps, 25 tracks never used in tuning (seeds 300-304) | 6560 s | 6074 s + 220 | **5875 s + 0** (faster than loganoe on all 25) |
+| Solo, 50 laps, 6 tracks | 19553 s | 19458 s + 135 | **17576 s + 0** |
 | Qualifying, best laps, 21 tracks | no legal lap on 4 tracks | 1126.3 s | **1085.6 s** (faster on 20 of 21) |
 | Rain, 14 laps, 6 tracks x 4 rain patterns | 25122 s | 24799 s incl. penalties | **22158 s**, 0 contacts, 0 track limits |
 
 Full 50-lap races on 8 tracks, two teams of each bot, `time_optimal_v3` starting behind (`tools/grid.py`): it won 7 of 8, with mean finishes of 2.9 and 3.5 against 5.6 and 5.9, 77 contacts against 269 and 52 track-limit hits against 771.
 
-Known limits: on flowing/24, which is almost flat out, loganoe's bot won the race (four stops for ours against three). In short races through slow traffic ours loses about 6 s on lap 1 and only comes out ahead once penalties are counted. Nothing here has been run on the live site. Design notes and lessons: `notes.md` §7.
+**Shorter races are closer.** Over 20 laps on 8 unseen tracks, again starting behind, loganoe's bot won 5 and ours 3. Ours took the tight tracks by a wide margin and had the better mean finish (3.6 and 4.8 against 3.9 and 5.6), but lost the fast ones by about 5-35 s.
+
+Known limits: on nearly flat-out tracks (flowing/24 in the 50-lap set, and most power and flowing tracks over 20 laps) ours is quicker alone but loses 0.5-1 s a lap when running close behind other cars, while loganoe's bot gains from the slipstream. In short races through slow traffic ours loses about 6 s on lap 1 and only comes out ahead once penalties are counted. The race, qualifying and rain rows were measured just before the last small change (no pit stop so late that finishing on worn tyres is quicker). Nothing here has been run on the live site. Design notes and lessons: `notes.md` §7.
 
 ### `bots/optimal_line_v3.py` — hand-tuned, precomputed racing line
 

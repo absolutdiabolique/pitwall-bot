@@ -13,6 +13,8 @@ Python (3.10+) with numpy. Point PITWALL_GAME at the checkout and run this file 
         # overtaking test: the candidate starts LAST behind slower rivals; prints its finishing rank per track
   python tools/bench.py solo  bots/optimal_line_v3.py --laps 20 --tracks classic/0,street/13   # tyre stints
   BENCH_RAIN=300,420,0.9 python tools/bench.py solo ...   # one rain cell: start s, duration s, peak 0..1
+  BENCH_RACE=1 python tools/bench.py solo ...        # race rules in the dry: penalties, DRS from lap 3
+  BENCH_TOTAL=50 python tools/bench.py solo ...      # tell the bot the race is this long, whatever --laps says
   BENCH_PHASE=quali python tools/bench.py solo ...   # bots see session.type == "quali" (single push laps)
   add  --json out.json  to keep per-lap times, wear and temperatures.
 
@@ -82,7 +84,7 @@ def job(args):
     # their last laps (e.g. no pit stop in the last 2) must see it here too, or the benchmark pits on the final lap.
     _orig_extras = S.SIM.v2_extras
 
-    def _extras(cars_, trial=False, _o=_orig_extras, _laps=laps):
+    def _extras(cars_, trial=False, _o=_orig_extras, _laps=int(os.environ.get("BENCH_TOTAL", laps))):
         out = _o(cars_, trial)
         out["session"]["laps_total"] = _laps
         return out
@@ -92,6 +94,10 @@ def job(args):
         st, du, pk = (float(v) for v in os.environ["BENCH_RAIN"].split(","))
         S.SIM.weather = WX.Weather(7, cells=[(st, du, pk)])
         S.SIM.rules = "race"      # the weather only advances (and penalties only apply) under race rules
+    elif os.environ.get("BENCH_RACE"):      # full race rules (penalties, DRS from lap 3), dry
+        import race.weather as WX
+        S.SIM.weather = WX.Weather(7, cells=[])
+        S.SIM.rules = "race"
     if os.environ.get("BENCH_PHASE"):
         S.SIM.phase = os.environ["BENCH_PHASE"]     # e.g. quali: bots then see session.type == "quali"
     dt = 1.0 / S.PHYS_HZ
@@ -150,7 +156,7 @@ def job(args):
                             "mean": round(sum(full) / len(full), 3) if full else None,
                             "coll": c.collisions, "dmg": round(c.damage, 3),
                             "off_s": round(off_s[c.id], 1), "grass_s": round(grass_s[c.id], 1),
-                            "pit": c.pit_stops, "setup": getattr(c, "setup", None), "fin": fin.get(c.id), "cand": c.id in cand_ids, "lap_times": lap_times[c.id], "tl": c.track_limits, "pen": round(c.penalty + c.pen_served, 1), "lap_info": lap_info[c.id], "exc": exc[c.id], "wear": [round(w, 2) for w in c.wears], "temps": [round(t) for t in c.temps]})
+                            "pit": c.pit_stops, "setup": getattr(c, "setup", None), "fin": fin.get(c.id), "cand": c.id in cand_ids, "lap_times": lap_times[c.id], "tl": c.track_limits, "pen": round(c.penalty, 1), "served": round(c.pen_served, 1), "lap_info": lap_info[c.id], "exc": exc[c.id], "wear": [round(w, 2) for w in c.wears], "temps": [round(t) for t in c.temps]})
     return out
 
 

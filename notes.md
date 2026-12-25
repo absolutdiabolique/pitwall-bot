@@ -69,8 +69,10 @@ file once cost ~60k tokens and got truncated. Assemble such files via a script t
 instead (see how `bots/neural_net_v3.py` was built: header + support code + weight literals assembled by a
 Python script, never opened with the Read tool).
 
-## 2. The two bots in this repo
+## 2. The bots in this repo
 
+- **`bots/time_optimal_v3.py`** — the fastest bot and the one to upload (Dec 25 2026). Written from scratch from the game's
+  physics; shares no code with the others. See section 7.
 - **`bots/optimal_line_v3.py`** — hand-tuned controller with a precomputed whole-lap racing line (see the
   curvature gotcha above), plus v3-aware wake/thermal/brake-bias/ERS logic. Solo lap ~65.6s on Classic
   (vs. ~67.5s for a plain reactive-heuristic line). Validated safe in multi-car testing.
@@ -335,3 +337,40 @@ wall time including ~16 trained variants. Final numbers: README "Neural net".
 
 **Next candidates**: rain transitions (above); slide rate / track discipline in the 5-car suite (a teacher with a little more margin, or more
 weight on trouble rows); overtaking (neither bot has it); real quali; confirming the 200+ km/h second-to-last-corner speed on the site's own map.
+
+## 7. The time-optimal bot (Dec 25 2026)
+
+`bots/time_optimal_v3.py`. Goal: be faster than https://github.com/loganoe/pitwall-bot, which beat `optimal_line_v3.py` by about 7 % over
+a 4-lap sprint. Results are in the README. No code was taken from that repo (it is MIT, so reuse would need its notice); what its laps did show was
+which ideas pay: low drag / low downforce on fast tracks, using the kerbs, pricing battery energy, and one flat-out qualifying lap on softs.
+
+**Where the time was** (old bot against the new one, largest first)
+1. **The line.** Minimum curvature is not minimum time. The new line minimises lap time directly: forward/backward friction-circle lap model,
+   exact gradient by the adjoint method, FFT-smoothed Adam over the lateral offsets, out to 8.2 m (the white line is at 7.5, all four wheels are off at
+   about 8.5; the kerb costs 8 % grip). Rolling resistance and the speed lost by turning (`k^2 v^3 / 240`) belong in the model.
+2. **Grip actually used.** The old bot planned at 0.88 of the grip because its steering could not hold more. Controls act one tick late, so
+   `predict()` runs the game's own integrator one tick ahead and the steering law is near dead-beat; tracking error is a few cm at 0.985 of the grip.
+3. **Setup per track.** Downforce 0 on power tracks and the faster flowing ones, 8-10 on technical, street and Classic. The choice needs a half-converged line:
+   from a line made for the wrong car it picks the wrong car (cost 0.5 s a lap on flowing/34 before `init()` ran two stages).
+4. **Battery.** Seconds per joule along the lap, one price for the whole lap. Extra power only helps above about 73 m/s (traction limited below).
+5. **Tyres.** Lap time falls off a cliff at 0.75 wear, so run stints right up to it and never past: hard tyres, `PIT_WEAR` 0.72. A stop costs about 28.5 s. Driving more
+   gently to save a stop, or a tyre-friendly setup, was slower in total on every set of tracks tried.
+
+**Traffic bugs worth remembering** (each found by tracing incidents, none visible in solo laps)
+- *Lights out*: rivals below racing speed were predicted at constant speed, so the whole grid looked parked and the car swerved between lanes. Cost 65-110 m in 6 s.
+  Now predicted from their measured acceleration, and lane changes are sized for the speed the car is about to reach.
+- *Knocks*: a light touch leaves spin (`omega_ext`, decays at 2.5/s) that steering cannot cancel (yaw is capped at 1.15 g/v), and the tyres then pull the car wherever the nose
+  points. The friction circle serves braking first, so braking hard makes the car go straight on instead: `slide_out()` decides. Contacts in a mixed field 80 -> 40.
+- *Facing the wall*: turning the short way round pinned the car against it for good. It now turns by way of the road and reverses when stuck.
+- *Line changes under the car*: swapping in a re-optimised line mid-corner threw the car wide (mostly in the rain). `install()` blends it in ahead.
+- Cars that are off the road, sliding or crawling are predicted from their real velocity; they tend to come straight back across the track.
+- 5 % of grip is held back in corners while a car is alongside (track limits 40 -> 26 in the mixed field).
+
+**Measuring traffic is noisy.** The same bot in the same 8-car, 8-track test gave 7 and 20 contacts, because the optimiser is limited by wall-clock time and races are
+chaotic. Several single-run "improvements" vanished on repetition; compare at least two or three runs, and prefer changes that move contacts and track limits together.
+
+**Known limits**
+- In short races through slow traffic it loses about 6 s on lap 1 against that bot, which barges through and takes the penalties; it is ahead once penalties count.
+- Fast tracks (flowing/24, flowing/34) are close: solo it is under 1 % quicker over 4 laps, and the race there is decided by traffic and the number of stops.
+- Rain tyres last only about 3 laps on tight tracks, so long wet races are mostly pit strategy.
+- Not tested on the live site, only in the game's own code (including its real bot process, `runner.py`).

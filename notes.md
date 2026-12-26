@@ -353,7 +353,7 @@ which ideas pay: low drag / low downforce on fast tracks, using the kerbs, prici
 3. **Setup per track.** Downforce 0 on power tracks and the faster flowing ones, 8-10 on technical, street and Classic. The choice needs a half-converged line:
    from a line made for the wrong car it picks the wrong car (cost 0.5 s a lap on flowing/34 before `init()` ran two stages).
 4. **Battery.** Seconds per joule along the lap, one price for the whole lap. Extra power only helps above about 73 m/s (traction limited below).
-5. **Tyres.** Lap time falls off a cliff at 0.75 wear, so run stints right up to it and never past: hard tyres, `PIT_WEAR` 0.72. A stop costs about 28.5 s. Driving more
+5. **Tyres.** Lap time falls off a cliff at 0.75 wear. The first version stopped at a fixed 0.72; `plan_stints()` (below) replaced that in the dry. A stop costs about 28.5 s. Driving more
    gently to save a stop, or a tyre-friendly setup, was slower in total on every set of tracks tried.
 
 **Traffic bugs worth remembering** (each found by tracing incidents, none visible in solo laps)
@@ -369,11 +369,37 @@ which ideas pay: low drag / low downforce on fast tracks, using the kerbs, prici
 **Measuring traffic is noisy.** The same bot in the same 8-car, 8-track test gave 7 and 20 contacts, because the optimiser is limited by wall-clock time and races are
 chaotic. Several single-run "improvements" vanished on repetition; compare at least two or three runs, and prefer changes that move contacts and track limits together.
 
+**Second pass, evening of Dec 25: keeping its own pace in a pack.** The gap was found by logging every tick of a race and comparing each 10 m of track with the same
+bot's solo lap. None of the suspects from the first pass (grip margin, wake margin, following cap) was the main cause.
+- *Leaving the line for nothing* (about 67 s per car in a 20-lap race): any car within 160 m made the bot compare lanes, and a 2.4 s rollout rewards cutting inside because
+  the bill comes after the horizon. `GATE` / `OFF`: no lane may score better than the free line does with nobody there, so it only moves when a car on the line really costs time.
+  `OFF` 1 instead of 3 cut contacts in one test and raised them in the next: no real difference.
+- *Pitting at a fixed wear* left the last stint over the cliff. `plan_stints()` plans all remaining stops together. Lap time follows the **most worn wheel**, not the mean:
+  T = T0 * exp(0.70 gx (0.8 L(max) + 0.2 L(mean))), L = -ln(grip lost to wear), within 0.7 %.
+- *A line made for fresh tyres* is up to 0.8 s a lap off late in a stint. `MIDLIFE`: the race line is made for 94 % of fresh grip (0.95 and 0.91 were equal, 1.0 and 0.87 slower),
+  closer to full grip in races under 14 laps.
+- *The way back after a touch* followed the road's bend, which asked for half the speed it had, and braking then took the steering away. `Arc` is the least-bending path back
+  to the line inside the road. With penalties: 3.0 s lost per knock, was 3.6.
+- *Out of the pits* the same path is used, and it is stored as an offset from the line. When `install()` swapped in a new line, the whole path moved with it, over the track limit:
+  +5 s in 6 of 138 pit exits, always near 400 m. `install()` now drops the path so it is planned afresh. Watch for this with anything stored relative to the line.
+- *Rivals keep their lane too* (`HOLDS`), and a car more than 0.4 m ahead alongside will take its line (`YIELD`). Two of our own cars could block each other at a wall for
+  minutes; a random back-off time frees them (0 of 250 random pairs stuck, was 2).
+
+**What did not work**
+- Simulating a few braking shares ahead when too fast for a corner. It looked good in the knock test (worst tenth 4.3 -> 3.5 s) and won every race on fast tracks, but on tight
+  tracks contacts went from 0.4-0.9 to 2.4-2.9 per car and track limits doubled. It knew neither the car ahead nor the +5 s for four wheels off, and **the knock test only measured
+  time, not penalties** (`tools/knock.py` now counts both). Teaching it both was not enough. Always race tight *and* fast tracks before keeping a traffic change.
+- A full simulated slide recovery: worse than counter-steering (1.9 against 1.4 s per knock).
+- Other setups for fast tracks: all within 0.4 % over 50 laps.
+
+**How big the gain is, and how not to fool yourself.** On tracks used for tuning the new version looked 1 % quicker per car; on 22 unused ones it was 0.2 %, which is within the
+margin of error. Single runs of 11 races swung by two or three wins, and two "improvements" from two runs each vanished on the next set of tracks. Compare old and new on the same
+unused tracks, at least twice, on time per car including penalties. Seeds 11-45, 300-304, 400-402, 500-502 and 600-602 have now been looked at; use new ones for the next verdict.
+Classic is the same track whatever its seed.
+
 **Known limits**
-- In short races through slow traffic it loses about 6 s on lap 1 against that bot, which barges through and takes the penalties; it is ahead once penalties count.
-- **Next thing to fix: running close behind other cars on fast tracks.** Solo it is quicker there too, but in a race it loses 0.5-1 s a lap in a pack while the other
-  bot gains from slipstream and DRS: lost flowing/24 over 50 laps and 5 of 8 unseen tracks over 20 laps. Not the number of stops: longer stints and tyre saving
-  were slower in total (3 stops 2584 s, 4 stops 2547 s on flowing/24). Suspects: grip held back near cars, the wake margin in the speed plan, the following cap.
-- `want_pit()` weighs a stop in the last 9 laps against finishing on worn tyres; without it, 20-lap races got a pointless second stop.
-- Rain tyres last only about 3 laps on tight tracks, so long wet races are mostly pit strategy.
+- It is touched a little more often than the first version (1.5 against 1.1 contacts per car over 20 laps) and gets about half a track-limit penalty more per car, nearly all after a touch.
+  Removing `HOLDS` or `YIELD` did not help. Fewer touches is the next thing to work on; after one, most of what is lost is at the limit of the physics.
+- In short races through slow traffic that bot is still quicker on lap 1: it barges through and takes the penalties.
+- Rain tyres last only about 3 laps on tight tracks, so long wet races are mostly pit strategy. With rain about, stops still follow the old fixed-wear rule (`PIT_WEAR`).
 - Not tested on the live site, only in the game's own code (including its real bot process, `runner.py`).

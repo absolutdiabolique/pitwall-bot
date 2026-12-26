@@ -12,25 +12,30 @@ This repo contains the bot source and a benchmark harness (`tools/bench.py`) —
 
 - **Line and car**: when it loads (about 2 s) it finds the line that minimises lap time under a model of the game's own physics, using the kerbs, then picks the fastest legal setup for that track. It keeps improving the line during the race for the real wind, road grip, tyres and wetness.
 - **Driving**: predicts the car one control tick ahead with the game's equations and follows the line at 98.5 % of the grip that is really there. Slowest corner on technical/12: 87 → 123 km/h; on Classic: 134 → 168 km/h.
-- **Battery, tyres, stops**: spends battery where a joule saves most time; chooses compounds and stops from wear and the rain forecast.
-- **Traffic**: simulates several lanes 2.4 s ahead among the predicted rivals; recovers from knocks, spins and being pinned to a wall.
+- **Battery, tyres, stops**: spends battery where a joule saves most time; plans all remaining stops together from the most worn wheel, and follows the forecast when rain is about.
+- **Traffic**: leaves its line only when a car on it really costs time, choosing among lanes simulated 2.4 s ahead; recovers from knocks, spins and being pinned to a wall.
 - **Qualifying**: stops for softs, one lap to charge the battery, one flat-out lap, repeat. The first timed lap comes about 3.5 minutes in.
 
 Measured on Dec 25 2026 with the tools below under race rules, against `optimal_line_v3.py` and [loganoe/pitwall-bot](https://github.com/loganoe/pitwall-bot) (times summed over tracks; "+" is penalty time still owed at the finish; lower is better):
 
 | Test | `optimal_line_v3` | loganoe | **`time_optimal_v3`** |
 |---|---|---|---|
-| Solo, 4 laps, 21 tracks | 5611 s | 5213 s + 155 | **5032 s + 0** (faster than loganoe on all 21) |
-| Solo, 4 laps, 25 tracks never used in tuning (seeds 300-304) | 6560 s | 6074 s + 220 | **5875 s + 0** (faster than loganoe on all 25) |
-| Solo, 50 laps, 6 tracks | 19553 s | 19458 s + 135 | **17576 s + 0** |
-| Qualifying, best laps, 21 tracks | no legal lap on 4 tracks | 1126.3 s | **1085.6 s** (faster on 20 of 21) |
-| Rain, 14 laps, 6 tracks x 4 rain patterns | 25122 s | 24799 s incl. penalties | **22158 s**, 0 contacts, 0 track limits |
+| Solo, 4 laps, 21 tracks | 5611 s | 5213 s + 155 | **5028 s + 0** (faster than loganoe on all 21) |
+| Solo, 4 laps, 25 more tracks (seeds 300-304, a few used for tuning) | 6560 s | 6074 s + 220 | **5879 s + 0** (faster than loganoe on all 25) |
+| Solo, 50 laps, 6 tracks | 19553 s | 19458 s + 135 | **17472 s + 0** |
+| Qualifying, best laps, 21 tracks | no legal lap on 4 tracks | 1126.3 s | **1084.5 s** (faster on 20 of 21) |
+| Rain, 14 laps, 6 tracks x 4 rain patterns | 25122 s | 24799 s incl. penalties | **22085 s**, 0 contacts, 2 track limits |
 
-Full 50-lap races on 8 tracks, two teams of each bot, `time_optimal_v3` starting behind (`tools/grid.py`): it won 7 of 8, with mean finishes of 2.9 and 3.5 against 5.6 and 5.9, 77 contacts against 269 and 52 track-limit hits against 771.
+**Races against loganoe's bot**, two teams of each, `time_optimal_v3` starting behind (`tools/grid.py`):
 
-**Shorter races are closer.** Over 20 laps on 8 unseen tracks, again starting behind, loganoe's bot won 5 and ours 3. Ours took the tight tracks by a wide margin and had the better mean finish (3.6 and 4.8 against 3.9 and 5.6), but lost the fast ones by about 5-35 s.
+| Race | Won | Contacts per car | Track-limit hits per car |
+|---|---|---|---|
+| 50 laps, 8 tracks (most used for tuning) | **8 of 8** (mean finish 2.6 and 2.7 against 5.9 and 6.8) | 2.8 against 7.6 | 2.5 against 25.9 |
+| 20 laps, 11 tracks never used in tuning (seeds 600-602), two runs | **21 of 22** (mean finish 3.2 against 5.8) | 1.5 against 3.9 | 1.4 against 12.0 |
 
-Known limits: on nearly flat-out tracks (flowing/24 in the 50-lap set, and most power and flowing tracks over 20 laps) ours is quicker alone but loses 0.5-1 s a lap when running close behind other cars, while loganoe's bot gains from the slipstream. In short races through slow traffic ours loses about 6 s on lap 1 and only comes out ahead once penalties are counted. The race, qualifying and rain rows were measured just before the last small change (no pit stop so late that finishing on worn tyres is quicker). Nothing here has been run on the live site. Design notes and lessons: `notes.md` §7.
+The version before this one, on the same 20-lap races, won 15 of 22. Its time per car was only 0.2 % slower (margin of error 0.4 %), and on another set of 11 unused tracks an almost final build won 20 of 22 against its 21, so over 20 laps the gain is small. Over 50 laps it is clearer: 0.6 % quicker alone, and flowing/24 is won for the first time.
+
+Known limits: it touches other cars a little more often than the version before (1.5 against 1.1 per car over 20 laps) and gets about half a track-limit penalty more per car, nearly all of them after a touch. In short races through slow traffic loganoe's bot is still quicker on lap 1. Races vary a lot from run to run. Nothing here has been run on the live site. Design notes and lessons: `notes.md` §7.
 
 ### `bots/optimal_line_v3.py` — hand-tuned, precomputed racing line
 
@@ -110,11 +115,12 @@ python tools/bench.py pass  bots/optimal_line_v3.py examples/template.py example
 BENCH_RAIN=300,420,0.9 python tools/bench.py solo bots/optimal_line_v3.py --laps 20 --tracks classic/0,street/13   # one rain cell (start s, duration s, peak)
 ```
 
-`BENCH_RACE=1` turns on race rules in the dry (penalties, DRS), and `BENCH_TOTAL=50` tells the bot how long the race is whatever `--laps` says. Two more tools use the same setup:
+`BENCH_RACE=1` turns on race rules in the dry (penalties, DRS), and `BENCH_TOTAL=50` tells the bot how long the race is whatever `--laps` says. Three more tools use the same setup:
 
 ```bash
 python tools/grid.py --laps 50 --tracks classic/0,power/21 other_bot.py bots/time_optimal_v3.py   # standing start, two cars per bot, race rules
 python tools/quali.py --seconds 420 --tracks all bots/time_optimal_v3.py                         # best legal qualifying lap
+python tools/knock.py --knocks 24 --tracks classic/0,flowing/24 bots/time_optimal_v3.py           # time and penalties lost after a touch
 ```
 
 `time_optimal_v3.py` limits its line search by wall-clock time, so its results vary slightly from run to run, and races in traffic vary a lot: repeat them before believing a difference.

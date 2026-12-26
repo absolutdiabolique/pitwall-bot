@@ -16,6 +16,7 @@ Needs numpy. Measured results and the reasoning behind the constants: README.md 
 API = 3
 
 import math
+import random
 import time
 
 import numpy as np
@@ -54,6 +55,20 @@ CROWD = 0.05            # share of grip held back in corners with a car alongsid
 TRUST = 0.0            # m a car beside us is expected to come over into our space
 POLISH = 12           # restarts of the line search while parked before the start
 ITERS_TICK = 5        # line-optimiser iterations per control tick (about 1 ms each)
+STINTS = 1             # plan all remaining stints together instead of pitting at a fixed wear
+GATE = 1               # leave the line only when a car on it costs us time
+OFF = 3.0              # m, what being off the planned line at the end of a rollout is worth
+MIDLIFE = 0.94          # the race line is made for tyres with this share of their fresh grip
+ML_LAPS = 14.0         # in races shorter than this many laps the tyres stay fresher: closer to full grip
+FADE = 2               # after a knock, let the offset from the line fade out instead of following the road
+ARC_W = 0.003
+ARC_A, ARC_R = 0.3, 7.4
+DEV = 1.4              # m off the path before it is planned afresh from where the car is
+HOLDS = 1              # rivals may stay in their lane as well as move with the line
+QW, QO, QB, QC = 60.0, 15.0, 150.0, 0.95     # choosing the way back: m per m too wide, per m/s too fast, per share of grip above QC
+REPATH = 1
+QT = 250.0              # m, what a way back that may leave the road costs
+YIELD = 0.4           # m a car alongside has to be ahead before we expect it to take its line and make room
 HORIZON = 80          # path nodes (4 m each) in the live speed plan
 AUTO_SETUP = True
 TYRE_LEVEL = 4
@@ -335,7 +350,7 @@ def _finish_line(pl, n):
     N1 = (np.roll(n, -1) - np.roll(n, 1)) / (cl + np.roll(cl, 1))
     CENTRE.update(N=pl.N, px=cxs.tolist(), py=cys.tolist(), dx=cdx.tolist(), dy=cdy.tolist(), l=cl.tolist(), k=ck.tolist(),
                   hd=np.unwrap(np.arctan2(cdy, cdx)).tolist())
-    LINE.update(surf=sf.tolist(), n1=N1.tolist(), kc=ck.tolist(), worth=pl.worth.tolist(), price=pl.price, n=n.tolist(), px=px.tolist(), py=py.tolist(), dx=dx.tolist(), dy=dy.tolist(), l=l.tolist(),
+    LINE.update(ka=np.asarray(k), na=np.asarray(n), surf=sf.tolist(), n1=N1.tolist(), kc=ck.tolist(), worth=pl.worth.tolist(), price=pl.price, n=n.tolist(), px=px.tolist(), py=py.tolist(), dx=dx.tolist(), dy=dy.tolist(), l=l.tolist(),
                 k=k.tolist(), hd=hd.tolist(), U=(V * V).tolist(), T=T, N=pl.N, src=list(pl.src), val=list(pl.val))
 
 
@@ -355,6 +370,9 @@ def install(pl, me):
             n = n - d
             CAR["again"] = (j + pl.N // 2) % pl.N
     _finish_line(pl, n)
+    mv = CAR.get("mv")
+    if REPATH and mv is not None and mv.o is not None and mv.xo < mv.o.L:      # its offsets were from the old line: plan it afresh
+        CAR["mv"] = None
 
 
 def refine(state):
@@ -392,7 +410,7 @@ def refine(state):
                 q = cells.get(int(i * TRACK["length"] / pl.N // 40.0))
                 if q:
                     g[i] = q[0] if n[i] > 2.5 else q[2] if n[i] < -2.5 else q[1]
-            g *= need
+            g *= need * (1.0 - (1.0 - MIDLIFE) * min(1.0, (state["session"].get("laps_total") or 99) / ML_LAPS) if state["session"].get("type") != "quali" else 1.0)
         CAR["keep"], pl.wetness = None, wet
         pl.env(w["wind"], g)
         pl.gen = pl.steps(sched)
@@ -484,6 +502,7 @@ def choose_setup(pl):
             if best is None or T < best[0]:
                 best = (T, lv)
     pl.kd, pl.cd, pl.m, pl.pw = keep
+    CAR["rec"] = best[2:]
     return best[1]
 
 
@@ -621,28 +640,81 @@ class Quint:
                 (2 * c + t * (6 * d + t * (12 * e + t * 20 * f))) / (L * L))
 
 
+class Arc:
+    """Offset from the planned line, from where the car is now back to zero after L metres, along the path that bends
+    least within the road. Same interface as Quint."""
+    H = 6.0
+
+    def __init__(self, jc, off, slope, len_):
+        h = self.H
+        M = max(6, int(len_ / h))
+        self.L, self.d1 = M * h, 0.0
+        i = (jc + (np.arange(M + 1) * h / 4.0).astype(int)) % LINE["N"]
+        k, n = LINE["ka"][i], LINE["na"][i]
+        D = np.zeros((M, M + 2))                            # second differences at nodes 1..M of offsets 0..M+1
+        q = np.arange(M)
+        D[q, q], D[q, q + 1], D[q, q + 2] = 1 / h ** 2, -2 / h ** 2, 1 / h ** 2
+        o = np.zeros(M + 2)
+        o[0], o[1] = off, off + slope * h
+        F = D[:, 2:M]                                        # free offsets 2..M-1
+        fix = D[:, 0] * o[0] + D[:, 1] * o[1]
+        A = (1 + ARC_A) * F.T @ F
+        b = -F.T @ (k[1:M + 1] + (1 + ARC_A) * fix)
+        lo, hi = -ARC_R - n[2:M], ARC_R - n[2:M]
+        W, tgt = np.zeros(M - 2), np.zeros(M - 2)
+        for _ in range(5):                                  # push back inside the road where it runs out
+            z = np.linalg.solve(A + np.diag(W), b + W * tgt)
+            bad = (z < lo - 0.05) | (z > hi + 0.05)
+            if not (bad & (W == 0)).any():
+                break
+            tgt = np.where(z < lo - 0.05, lo, np.where(z > hi + 0.05, hi, tgt))
+            W = np.where(bad | (W > 0), ARC_W, 0.0)
+        o[2:M] = z
+        self.o = o.tolist()
+        self.o2 = np.r_[0.0, D @ o].tolist()
+        self.o2[0] = self.o2[1]
+
+    def at(self, x):
+        if x >= self.L:
+            return 0.0, 0.0, 0.0
+        x = max(0.0, x) / self.H
+        i = int(x)
+        f, o, h = x - i, self.o, self.H
+        a, b = self.o2[i], self.o2[min(i + 1, len(self.o2) - 1)]
+        d = o[i + 1] - o[i]                                 # cubic piece with these second derivatives
+        return (o[i] + f * d + h * h / 6 * ((f ** 3 - f) * b + ((1 - f) ** 3 - (1 - f)) * a),
+                d / h + h / 6 * ((3 * f * f - 1) * b - (3 * (1 - f) ** 2 - 1) * a), a + (b - a) * f)
+
+
 class Move:
     """The path actually driven: a smooth blend (weight w) between the planned line and a lane y metres left of the
-    centreline. It always stays between the two, so it can never leave the road."""
+    centreline. It always stays between the two, so it can never leave the road. After a knock an offset o is added
+    that fades out: the way back to the line that bends least."""
 
-    def __init__(self, w, y):
+    def __init__(self, w, y, o=None):
         self.w, self.y, self.xw, self.xy = w, y, 0.0, 0.0
+        self.o, self.xo = o, 0.0
 
     def active(self):
-        return self.xw < self.w.L or self.w.d1 > 1e-6
+        return self.xw < self.w.L or self.w.d1 > 1e-6 or (self.o is not None and self.xo < self.o.L)
 
     def advance(self, d):
         self.xw += d
         self.xy += d
+        self.xo += d
 
     def at(self, x, k, kc, n, n1):
         """Offset from the line, its slope, and the curvature of the blended path x metres on."""
         w, w1, w2 = self.w.at(self.xw + x)
+        o = o1 = 0.0
+        if self.o is not None and self.xo + x < self.o.L:
+            o, o1, o2 = self.o.at(self.xo + x)
+            k += o2
         if w == 0.0 and w1 == 0.0 and w2 == 0.0:
-            return 0.0, 0.0, k
+            return o, o1, k
         y, y1, y2 = self.y.at(self.xy + x)
         kl = kc / max(0.4, 1 - kc * y) + y2
-        return w * (y - n), w1 * (y - n) + w * (y1 - n1), k + w * (kl - k) + w2 * (y - n) + 2 * w1 * (y1 - n1)
+        return o + w * (y - n), o1 + w1 * (y - n) + w * (y1 - n1), k + w * (kl - k) + w2 * (y - n) + 2 * w1 * (y1 - n1)
 
     def lane(self, y1, len_):
         """Go to (or change) the lane."""
@@ -802,6 +874,53 @@ def drive_pit_lane(me):
     return {"throttle": 0.0, "brake": min(1.0, -a / 25.0), "steer": 0.0}
 
 
+def worn(w):
+    """Log of the grip lost with the most worn wheel at w (the others trail it by about a fifth)."""
+    a = 1 - 0.16 * w if w < 0.75 else max(0.42, 0.88 - 1.7 * (w - 0.75))
+    b = 1 - 0.128 * w if w < 0.9375 else 0.85
+    return -0.8 * math.log(a) - 0.2 * math.log(b)
+
+
+def stint(c, w, r, n):
+    """Times of up to n laps, as running totals, on compound c from worst-wheel wear w. r: medium's wear per lap."""
+    ex, r = 0.7 * LINE["gx"], r * WEAR_X[c]
+    t, out = 0.0, [0.0]
+    base = LINE["T"] * WET_GRIP[c][0] ** -ex
+    for _ in range(n):
+        d = r * (1 + 0.35 * w)
+        t += base * math.exp(ex * 0.5 * (worn(min(1.1, w + 0.25 * d)) + worn(min(1.1, w + 0.75 * d))))
+        w += d
+        out.append(t)
+        if w > 1.15:
+            break
+    return out
+
+
+def plan_stints(wear, r, n):
+    """n laps to go after this one, worst wheel at `wear` by then: (stop at the end of this lap?, compound to fit)."""
+    fresh = {c: stint(c, 0.0, r, n) for c in ("soft", "medium", "hard")}
+    B, first = [0.0], ["hard"]
+    for m in range(1, n + 1):
+        best = (1e9, "hard")
+        for c, S in fresh.items():
+            if m < len(S):
+                best = min(best, (S[m], c))
+            for k in range(1, min(m, len(S))):
+                best = min(best, (S[k] + PIT_LOSS + B[m - k], c))
+        B.append(best[0])
+        first.append(best[1])
+    S = stint(CAR["on"], wear, r, n)
+    cost = [S[k] + (PIT_LOSS + B[n - k] if k < n else 0.0) for k in range(len(S))]
+    k = min(range(len(cost)), key=cost.__getitem__)
+    CAR["stints"] = (k, first[max(0, n - k)], B[n])
+    return k == 0 and n > 0, first[max(0, n - k)] if k < n else first[n]
+
+
+def dry_ahead(weather):
+    return weather.get("wetness", 0.0) < 0.03 and weather.get("rain", 0.0) < 0.01 and not any(
+        q["rain_p"] > 0.3 and q["intensity"] > 0.05 for q in weather.get("forecast") or [])
+
+
 def want_pit(me, ses, weather, laps_left):
     """Box at the end of this lap? Yes if another lap after it would take the tyres over the edge."""
     wear, s = me["tyre_wear"], me["s"] / TRACK["length"]
@@ -813,7 +932,21 @@ def want_pit(me, ses, weather, laps_left):
     if t[1] > 0.6:
         CAR["wearlap"] = wear / t[1] / wear_x(me["tyre"], weather.get("wetness", 0.0))
     rate = 1.04 * CAR.get("wearlap", 0.12) * wear_x(me["tyre"], weather.get("wetness", 0.0))
-    if me["damage"] > 0.45 or CAR["tyres"][1]:
+    if me["damage"] > 0.45:
+        return laps_left is None or laps_left > 1
+    if STINTS and laps_left is not None and me["tyre"] in ("soft", "medium", "hard") and me.get("wheels") and dry_ahead(weather):
+        key = (me["laps"], int(4 * s), me["tyre"])
+        if CAR.get("dp_key") != key:
+            CAR["dp_key"], CAR["on"] = key, me["tyre"]
+            top = max(q["wear"] for q in me["wheels"].values())
+            if t[1] > 0.6:
+                CAR["wearmax"] = top / t[1] / (1 + 0.175 * top) / WEAR_X[me["tyre"]]
+            r = CAR.get("wearmax", 0.1)
+            CAR["dp"] = plan_stints(top + r * WEAR_X[me["tyre"]] * (1 + 0.35 * top) * (1 - s), r, max(0, laps_left - 1))
+        CAR["tyres"] = (CAR["dp"][1], False)
+        return CAR["dp"][0]
+    CAR.pop("dp_key", None)
+    if CAR["tyres"][1]:
         return laps_left is None or laps_left > 1
     if laps_left is not None and wear + rate * (laps_left - s) < PIT_WEAR + 0.05:
         return False                                        # these will last to the flag
@@ -866,7 +999,7 @@ def rivals(state, j, v, y_me):
             straight = y + (drift + n1) * min(t, 0.5)
             w = min(1.0, 0.25 + t)
             yq = (1 - w) * straight + w * follow if not wild else y + (drift + n1) * min(t, 1.6)
-            if abs(g) < 10.0:                                 # beside us: it stays on its own side
+            if abs(g) < 10.0 and (g < YIELD or q < 3):        # beside us: it stays on its own side, unless its nose is ahead
                 yq = max(yq, min(y, y_me + SIDE - TRUST)) if y > y_me else min(yq, max(y, y_me - SIDE + TRUST))
             xs.append(x)
             ys.append(max(-8.2, min(8.2, yq)) if abs(y) < 8.5 else yq if WILD else y)
@@ -919,6 +1052,8 @@ def rollout(mv, j, v, mu, dn, amax, cars, give=None):
             if dx > CAR_LEN + 0.8 or dx < -(CAR_LEN + 0.6):
                 continue
             dy = abs(y - yo_[q]) - o["wide"]
+            if HOLDS and q < 9 and g > CAR_LEN - 0.2:
+                dy = min(dy, abs(y - yo) + 0.4)
             if dy >= SIDE:
                 continue
             if (g > CAR_LEN - 0.2 and dx > -3.0) or (o["name"] == give and dx > 0.0):     # it is ahead of us: slot in behind
@@ -934,9 +1069,15 @@ def rollout(mv, j, v, mu, dn, amax, cars, give=None):
     return x + SPEED_W * vq - cost, over, out, cost, bend
 
 
+def way_cost(sc, ov, wide, bend):
+    """What a way back to the line costs, in metres, from what rollout() says about it. Past about 8.4 m all four wheels
+    can be off the road: +5 s."""
+    return QW * max(0.0, wide) + (QT if wide > 0.6 else 0.0) + QO * max(0.0, ov) + QB * max(0.0, bend - QC) - sc
+
+
 def copy_move(mv):
     m = Move(mv.w, mv.y)
-    m.xw, m.xy = mv.xw, mv.xy
+    m.xw, m.xy, m.o, m.xo = mv.xw, mv.xy, mv.o, mv.xo
     return m
 
 
@@ -971,6 +1112,10 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax):
             give = CAR["give"] = None
         sc0, over0, out0, cost0, bend0 = rollout(mv, j, v, mu, dn, amax, cars, give)
         on_line = mv.w.d1 == 0.0
+        free = 1e9
+        if GATE:                                             # cutting towards the inside looks quick within the horizon, but is paid for later
+            free = rollout(Move(Quint(0.0, 0.0, 0.0, 0.0, 1.0), Quint(0.0, 0.0, 0.0, 0.0, 1.0)), j, v, mu, dn, amax, [])[0]
+            sc0 = min(sc0, free) - (0.0 if on_line else OFF)
         if dwell <= 0 or cost0 > 3.0:
             best = sc0 + (STAY if dwell <= 0 else 2 * STAY)
             pick = None
@@ -983,7 +1128,7 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax):
                 opts += [(None, beside[0][5]["name"]), ("keep", beside[0][5]["name"])]
             for y, gv in opts:
                 if y == "keep":
-                    sc = rollout(mv, j, v, mu, dn, amax, cars, gv)[0]
+                    sc = min(free, rollout(mv, j, v, mu, dn, amax, cars, gv)[0]) - (0.0 if on_line or not GATE else OFF)
                     if sc > best:
                         best, pick = sc, (mv, gv)
                     continue
@@ -997,7 +1142,8 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax):
                         break
                 else:
                     continue
-                sc += LINE_BONUS if y is None else -0.15 * far
+                sc = min(sc, free)
+                sc += LINE_BONUS if y is None else -0.15 * far - (OFF if GATE else 0.0)
                 if not cars:
                     sc = 1e9
                 if sc > best:
@@ -1028,6 +1174,8 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax):
         closing = max(0.5, v + 2.0 - vo)
         q = min(STEPS - 1, int((g - CAR_LEN) / closing / DT))
         side = min(abs(path_y(g) - yo), abs(path_y(xs[q]) - ys[q]))
+        if HOLDS:                                            # it may as well stay in its lane
+            side = min(side, abs(path_y(xs[q]) - yo) + 0.4)
         gp = max(CAR_LEN, g - max(0.0, v - vo))
         air = max(air, (1 - gp / 80.0) * (1 - side / (2.5 + 0.03 * gp)))
         if side < SIDE - 0.25:
@@ -1060,7 +1208,7 @@ def drive(state):
     laps_left = ses["laps_total"] - me["laps"] if ses.get("laps_total") else None
     wn = weather.get("wetness", 0.0)
     CAR["tick"] = CAR.get("tick", -1) + 1
-    if CAR["tick"] % 20 == 0 or "tyres" not in CAR:
+    if "tyres" not in CAR or CAR["tick"] % 20 == 0 and (quali or "dp_key" not in CAR):
         CAR["tyres"] = tyre_plan(me, state, laps_left)
     tyre = CAR["tyres"][0]
     if quali:                                                    # one-lap pace is all that counts
@@ -1097,7 +1245,7 @@ def drive(state):
     thc = CENTRE["hd"][jc] + kcj * CENTRE["l"][jc] * (uc - 0.5)
     nj, n1j = NL[jc] + (NL[(jc + 1) % N] - NL[jc]) * uc, N1[jc] + (N1[(jc + 1) % N] - N1[jc]) * uc
     mv = CAR.get("mv")
-    if mv is None or abs(nc - nj - mv.at(0.0, kj, kcj, nj, n1j)[0]) > 1.4:     # fresh from the pits, or knocked off line
+    if mv is None or abs(nc - nj - mv.at(0.0, kj, kcj, nj, n1j)[0]) > DEV:     # fresh from the pits, or knocked off line
         sl = max(-0.35, min(0.35, math.tan(max(-1.0, min(1.0, wrap(course - thc))))))
         hold = 1.0 if me["speed"] < 15.0 and me["laps"] == 0 else 0.0
         best = 1e9
@@ -1106,11 +1254,36 @@ def drive(state):
                 for back in (50.0,) if v < 25.0 else (0.8 * v, 1.3 * v, 2.0 * v):
                     m_ = Move(Quint(1.0, 0.0, 0.0, hold, max(30.0, back)), Quint(nc, sl, 0.0, far, max(30.0, run)))
                     sc, ov, wide, _, bend = rollout(m_, jc, v, 0.96 * mu_now, dn, 5.0, [])
-                    q = 3.0 * max(0.0, wide) + 2.0 * max(0.0, ov) + 25.0 * max(0.0, bend - 0.9) - 0.05 * sc
+                    q = way_cost(sc, ov, wide, bend)
+                    if q < best:
+                        best, mv = q, m_
+        if FADE and v >= 15.0:
+            keep = CAR.get("mv")
+            if FADE > 1:
+                best = 1e9
+                for run in (90.0, 150.0, 230.0, 320.0):
+                    m_ = Move(Quint(0.0, 0.0, 0.0, 0.0, 1.0), Quint(0.0, 0.0, 0.0, 0.0, 1.0), Arc(jc, nc - nj, sl - n1j, run))
+                    sc, ov, wide, _, bend = rollout(m_, jc, v, 0.96 * mu_now, dn, 5.0, [])
+                    q = way_cost(sc, ov, wide, bend)
+                    if q < best:
+                        best, mv = q, m_
+            for run in (0.5, 0.8, 1.2, 1.8, 2.6):
+                for old in (None, keep) if keep is not None and keep.w.d1 > 0.0 else (None,):
+                    if old is None:                          # back to the line, or to the lane we were in
+                        m_ = Move(Quint(0.0, 0.0, 0.0, 0.0, 1.0), Quint(0.0, 0.0, 0.0, 0.0, 1.0), Quint(nc - nj, sl - n1j, 0.0, 0.0, run * v))
+                    else:
+                        m_ = copy_move(old)
+                        m_.o = None
+                        d0, d1, _ = m_.at(0.0, kj, kcj, nj, n1j)
+                        m_.o, m_.xo = Quint(nc - nj - d0, sl - n1j - d1, 0.0, 0.0, run * v), 0.0
+                    sc, ov, wide, _, bend = rollout(m_, jc, v, 0.96 * mu_now, dn, 5.0, [])
+                    q = way_cost(sc, ov, wide, bend)
                     if q < best:
                         best, mv = q, m_
         CAR["mv"] = mv
     pit = want_pit(me, ses, weather, laps_left)
+    if not quali:
+        tyre = CAR["tyres"][0]
     if quali:
         pit = CAR["run"] == "in" or me["damage"] > 0.3 or (
             me["tyre"] != tyre and grip_at(tyre, wn) > 1.03 * grip_at(me["tyre"], wn))
@@ -1118,6 +1291,13 @@ def drive(state):
         lap_energy(me, 0.0 if laps_left == 1 else 0.2, laps_left == 1)
     dmgd = kd * (1 - 0.35 * me["damage"])
     v_cap, air = plan_moves(state, me, pit, jc, v, e, nc, 0.96 * mu_now, dmgd * (1 - 0.18 * me.get("wake", 0.0)), min(pw / m / v, P["max_drive_accel"]))
+    slow = CAR.get("slow", 0)
+    slow = CAR["slow"] = slow + 1 if me["speed"] < 4.0 and (me["laps"] > 0 or me["s"] > 60.0 and abs(nc) > 8.5) else max(0, slow - 3)
+    if slow > 40:                                                # blocking each other at the wall: stop waiting for the other car
+        CAR["jam"], CAR["slow"] = 50 + int(37 * random.random()), 0
+    jam = CAR["jam"] = max(0, CAR.get("jam", 0) - 1)
+    if jam:
+        v_cap = 1e9
     mv = CAR["mv"]
     ds = max(0.5, v * T)
     shifting = mv.active()
@@ -1251,6 +1431,11 @@ def drive(state):
         kc = 0.4 * kref + wrap(math.atan2(vy, vx) - h) / max(1.0, 1.6 * ds) if v > 5 else kc
         lim = 1.1 * grip / vv2
         kc = max(-lim, min(lim, kc))
+        if brk > 0.0 and any(o["status"] == "track" and not o["ghost"] and -7.5 < o["track_gap"] < -3.0
+                             and abs(o["lateral_offset"] - nc) < 2.4 for o in state["cars"]):
+            brk = 0.0                                        # a car is on our tail: braking would only keep us locked to it
+        if FADE > 1:
+            CAR["mv"] = None if not sliding and abs(ext) < 0.45 else CAR["mv"]
     kc -= 0.94 * ext / v                                         # cancel the leftover spin
     steer = math.atan(kc * P["wheelbase"]) / P["max_steer"]
     if turned:                                                   # facing the wrong way: turn round, by way of the road
@@ -1261,7 +1446,7 @@ def drive(state):
     vl_ = me["vx"] * math.cos(me["heading"]) + me["vy"] * math.sin(me["heading"])
     CAR["stuck"] = stuck = CAR.get("stuck", 0) + 1 if abs(vl_) < 1.5 and me["throttle"] > 0.3 and me["speed"] < 2.5 else 0
     if stuck > 12:                                               # nose against something: back off for a second
-        CAR["back"] = 24
+        CAR["back"] = 24 if not jam else 16 + int(30 * random.random())
     if CAR.get("back", 0) > 0:
         CAR["back"] -= 1
         thr, brk, steer = -1.0, 0.0, -1.0 if wrap(h - thc) < 0 else 1.0

@@ -385,6 +385,28 @@ bot's solo lap. None of the suspects from the first pass (grip margin, wake marg
 - *Rivals keep their lane too* (`HOLDS`), and a car more than 0.4 m ahead alongside will take its line (`YIELD`). Two of our own cars could block each other at a wall for
   minutes; a random back-off time frees them (0 of 250 random pairs stuck, was 2).
 
+**Third pass, Dec 26-27: a full 22-car field, and the car choice** (game version `50a1b3f`). The aim was 2.5 % on almost every track. Result: 2.35 % on average over 50 laps in a
+full field, faster in 18 of 18 races, 2.5 % or more in 6 of them (README). Twisty tracks gain about 3 %, fast ones 1.4-2.3 %.
+- *Where the ceiling is*. Alone the bot is 0.5-1.6 % from the best lap the physics allow, so no amount of work gives 2.5 % there. In a full field the version before was 4-11 % slower
+  than alone, so that is where the time was. On power tracks only about 2.5 % is left between a full field and an empty road.
+- *Rivals from memory*: `rivals()` predicts each car from the path and speed of its own earlier laps (8 m cells) instead of from our line. `explore()` drives a few dozen paths at once
+  in numpy among them, 3.6 s ahead.
+- *Braking behind a slower car* only counts on the grip that the bend leaves over (`MINB`, `HOLDB`, `CAPS`). Before, it braked hard in the bend behind someone and slid wide.
+- *Short lane changes* are allowed away from the start; *smooth ways* round a car and back to the line (`ways()`, `round_cars()`) come on top of the lanes: +0.8 % +- 0.45.
+- *A new plan needs 0.3 m more room than the current one* (`MORE`): +1.15 % +- 0.31, better on 6 of 6, fewer knocks. 0.6 m was no better.
+- *Car choice*: with the tyres worn to 0.92 of their grip in mind the best car often has more downforce than on fresh ones. Measured lone 50-lap races: technical/33 5 % faster with 10/5 than 6/10
+  (downforce/drag), Classic 1.2 %, three of four flowing and power tracks 1-1.8 % faster with 0/10. Tyre level 2-8 at the best downforce and drag is mostly flat (within 0.4 %, once 0.8 %).
+- *Car choice on a slow computer*: a half-finished line makes downforce look better than it is, and a loaded machine picked 10/5 on mixed/75, 1-2 % too slow. Now the car is picked with
+  every other node (twice as fast), and the step size of the optimiser shrinks with the time used, not with the iteration count. Regret against measured races on 13 tracks: 0.04 % (was
+  0.34 %), and 0.09 % on a computer three times slower (was about 0.5 %).
+- *3 s limit*: once a bot has said which API it uses, `server.py` restarts it after 3 s of silence, and `init()` runs inside that. Everything in `init()` now shares one time budget
+  (2.3 s, also on the slow cores). Test with `taskpolicy -b` on a Mac.
+- *Full battery*: the speed plan counts on generator drag, and stopped counting on it at once at 95 % charge. In the rain (little to spend it on) that happened in mid-braking: 3 m/s too fast, off
+  the road. It now fades out from 75 %. Rain 0.7 % faster than before.
+
+*Tried in the third pass, no gain*: waiting for several looks to agree before changing lane (halves the lane changes, not faster), a longer horizon with leaving the line only to win a place
+(2 % slower), a dearer change of lane, smaller grip margins in traffic, breaking away from a car we lean on, slipstreaming with the team mate.
+
 **What did not work**
 - Simulating a few braking shares ahead when too fast for a corner. It looked good in the knock test (worst tenth 4.3 -> 3.5 s) and won every race on fast tracks, but on tight
   tracks contacts went from 0.4-0.9 to 2.4-2.9 per car and track limits doubled. It knew neither the car ahead nor the +5 s for four wheels off, and **the knock test only measured
@@ -394,12 +416,13 @@ bot's solo lap. None of the suspects from the first pass (grip margin, wake marg
 
 **How big the gain is, and how not to fool yourself.** On tracks used for tuning the new version looked 1 % quicker per car; on 22 unused ones it was 0.2 %, which is within the
 margin of error. Single runs of 11 races swung by two or three wins, and two "improvements" from two runs each vanished on the next set of tracks. Compare old and new on the same
-unused tracks, at least twice, on time per car including penalties. Seeds 11-45, 300-304, 400-402, 500-502 and 600-602 have now been looked at; use new ones for the next verdict.
+unused tracks, at least twice, on time per car including penalties. Seeds 11-45, 71-101, 300-304, 400-402, 500-502 and 600-602 have now been looked at; use new ones for the next verdict.
+Best test so far: both versions in the *same* races, three teams each in a 22-car field, places swapped (`tools/grid.py`, name a bot once per team). Error over 6 tracks: 4 laps 1.2 %, 12 laps 0.3-0.6 %, 50 laps 0.3 %.
 Classic is the same track whatever its seed.
 
 **Known limits**
-- It is touched a little more often than the first version (1.5 against 1.1 contacts per car over 20 laps) and gets about half a track-limit penalty more per car, nearly all after a touch.
-  Removing `HOLDS` or `YIELD` did not help. Fewer touches is the next thing to work on; after one, most of what is lost is at the limit of the physics.
-- In short races through slow traffic that bot is still quicker on lap 1: it barges through and takes the penalties.
+- In a full field it still loses about 5 % against an empty road: off its line and on the way back to it, about 25 s a race in penalties and off the road, and knocks. Once knocked,
+  most of what is lost is at the limit of the physics, so avoiding knocks is what is left. Rollouts still promise 5-7 m more for a change of plan than it brings, compared with staying put.
+- In a full field loganoe's bot is usually ahead for the first few laps: it barges through and takes the penalties.
 - Rain tyres last only about 3 laps on tight tracks, so long wet races are mostly pit strategy. With rain about, stops still follow the old fixed-wear rule (`PIT_WEAR`).
 - Not tested on the live site, only in the game's own code (including its real bot process, `runner.py`).

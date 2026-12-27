@@ -8,15 +8,37 @@ This repo contains the bot source and a benchmark harness (`tools/bench.py`) —
 
 **Upload `bots/time_optimal_v3.py`**: it is the fastest of the bots here in every solo test, dry, wet and in qualifying.
 
-### `bots/time_optimal_v3.py` — minimum-time line, exact-model tracking, simulated traffic decisions (Dec 25 2026)
+### `bots/time_optimal_v3.py` — minimum-time line, exact-model tracking, simulated traffic decisions (Dec 27 2026)
 
-- **Line and car**: when it loads (about 2 s) it finds the line that minimises lap time under a model of the game's own physics, using the kerbs, then picks the fastest legal setup for that track. It keeps improving the line during the race for the real wind, road grip, tyres and wetness.
+- **Line and car**: when it loads (it stops itself after 2.3 s; the game restarts a bot that is silent for 3 s) it finds a rough line that minimises lap time under a model of the game's own physics, using the kerbs, picks the fastest legal setup for that track, then refines the line for that car. It keeps improving the line during the race for the real wind, road grip, tyres and wetness.
 - **Driving**: predicts the car one control tick ahead with the game's equations and follows the line at 98.5 % of the grip that is really there. Slowest corner on technical/12: 87 → 123 km/h; on Classic: 134 → 168 km/h.
 - **Battery, tyres, stops**: spends battery where a joule saves most time; plans all remaining stops together from the most worn wheel, and follows the forecast when rain is about.
-- **Traffic**: leaves its line only when a car on it really costs time, choosing among lanes simulated 2.4 s ahead; recovers from knocks, spins and being pinned to a wall.
+- **Traffic**: learns where each rival drives and how fast, and simulates a few dozen paths 3.6 s ahead among them: lanes, smooth ways round a car, and ways back to the line. It leaves its line only when a car on it really costs time. Recovers from knocks, spins and being pinned to a wall.
 - **Qualifying**: stops for softs, one lap to charge the battery, one flat-out lap, repeat. The first timed lap comes about 3.5 minutes in.
 
-Measured on Dec 25 2026 with the tools below under race rules, against `optimal_line_v3.py` and [loganoe/pitwall-bot](https://github.com/loganoe/pitwall-bot) (times summed over tracks; "+" is penalty time still owed at the finish; lower is better):
+**This version against the one before it (Dec 27 2026, game version `50a1b3f`).** Full 22-car field, 50 laps, standing start: three teams of each version in the same races, with one team each of loganoe's bot, `optimal_line_v3`, `neural_net_v3` and two of the game's own examples; every race run twice with the grid places swapped. Race time including penalties, on tracks not used for tuning except Classic:
+
+| Track type | Faster by, per track | Mean |
+|---|---|---|
+| street/73, 83, 93 | 3.5 %, 4.1 %, 1.5 % | **3.0 %** |
+| technical/72, 82, 86, 92 | 3.9 %, 2.2 %, 3.0 %, 2.5 % | **2.9 %** |
+| Classic (two runs) | 3.2 %, 2.3 % | **2.8 %** |
+| flowing/74, 84, 94 | 2.3 %, 2.0 %, 1.4 % | **1.9 %** |
+| power/71, 81, 91 | 2.2 %, 1.5 %, 1.8 % | **1.8 %** |
+| mixed/75, 85, 95 | 1.7 %, 1.5 %, 2.0 % | **1.7 %** |
+| **All 18** | faster in 18 of 18, by 2.5 % or more in 6 | **2.35 %** |
+
+Mean finish 5.0 against 9.7 (loganoe 12.4); a third fewer contacts and track-limit hits. These races were run with two late builds; the last fixes (car choice on a slow computer, full battery in the rain) came during and after them. The final build has run 4-lap full-field races and everything in the next table.
+
+| Alone, new tracks | Before | **Now** | |
+|---|---|---|---|
+| 50 laps, 12 tracks | 33398 s | **33312 s** | 0.3 % |
+| Qualifying, best laps, 12 tracks | 591.9 s | **589.5 s** | 0.4 % |
+| Rain, 14 laps, 10 tracks x 4 rain patterns | 36799 s | **36533 s** | 0.7 % |
+
+Alone there is little left: the lap is within 0.5-1.6 % of the best the game's physics allow. Against loganoe's bot over 50 laps (two cars each, starting behind, 6 of these tracks) a late build won 6 of 6; the version before won 5.
+
+**Older results**, measured on Dec 25 2026 with the version before this one and an older version of the game (`fdcea85`), with the tools below under race rules, against `optimal_line_v3.py` and [loganoe/pitwall-bot](https://github.com/loganoe/pitwall-bot) (times summed over tracks; "+" is penalty time still owed at the finish; lower is better):
 
 | Test | `optimal_line_v3` | loganoe | **`time_optimal_v3`** |
 |---|---|---|---|
@@ -33,9 +55,9 @@ Measured on Dec 25 2026 with the tools below under race rules, against `optimal_
 | 50 laps, 8 tracks (most used for tuning) | **8 of 8** (mean finish 2.6 and 2.7 against 5.9 and 6.8) | 2.8 against 7.6 | 2.5 against 25.9 |
 | 20 laps, 11 tracks never used in tuning (seeds 600-602), two runs | **21 of 22** (mean finish 3.2 against 5.8) | 1.5 against 3.9 | 1.4 against 12.0 |
 
-The version before this one, on the same 20-lap races, won 15 of 22. Its time per car was only 0.2 % slower (margin of error 0.4 %), and on another set of 11 unused tracks an almost final build won 20 of 22 against its 21, so over 20 laps the gain is small. Over 50 laps it is clearer: 0.6 % quicker alone, and flowing/24 is won for the first time.
+The version before that one, on the same 20-lap races, won 15 of 22. Its time per car was only 0.2 % slower (margin of error 0.4 %), and on another set of 11 unused tracks an almost final build won 20 of 22 against its 21, so over 20 laps the gain is small. Over 50 laps it is clearer: 0.6 % quicker alone, and flowing/24 is won for the first time.
 
-Known limits: it touches other cars a little more often than the version before (1.5 against 1.1 per car over 20 laps) and gets about half a track-limit penalty more per car, nearly all of them after a touch. In short races through slow traffic loganoe's bot is still quicker on lap 1. Races vary a lot from run to run. Nothing here has been run on the live site. Design notes and lessons: `notes.md` §7.
+Known limits: in a full field it is still about 5 % slower than alone, mostly from being off its line around slower cars and from knocks. loganoe's bot is usually ahead of it for the first few laps of a full-field race. Races vary a lot from run to run. Nothing here has been run on the live site. Design notes and lessons: `notes.md` §7.
 
 ### `bots/optimal_line_v3.py` — hand-tuned, precomputed racing line
 
@@ -120,6 +142,7 @@ BENCH_RAIN=300,420,0.9 python tools/bench.py solo bots/optimal_line_v3.py --laps
 ```bash
 python tools/grid.py --laps 50 --tracks classic/0,power/21 other_bot.py bots/time_optimal_v3.py   # standing start, two cars per bot, race rules
 python tools/quali.py --seconds 420 --tracks all bots/time_optimal_v3.py                         # best legal qualifying lap
+python tools/grid.py --laps 50 --tracks street/73 new.py other.py old.py new.py old.py ...         # full field: name each bot once per team (11 teams = 22 cars), then swap the places
 python tools/knock.py --knocks 24 --tracks classic/0,flowing/24 bots/time_optimal_v3.py           # time and penalties lost after a touch
 ```
 

@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Launch-video music for the PITWALL bot. Everything is synthesised here: no samples, nothing to license.
+"""Launch-video music for the PITWALL bot: percussion-led metal around a race start, with glitch edits.
 
   python make_track.py OUTDIR [60] [30]    writes launch_60s.wav and/or launch_30s.wav (48 kHz, 24 bit, stereo)
 
-Needs numpy and a C compiler (clang). 150 BPM, guitars tuned down to a low F. A bar is 1.6 s.
-Percussion-led metal: riffs and drum patterns are written as text, one character per 16th note, under "the tune".
+Drums and guitar are recordings from the sound library that GarageBand installs on a Mac; the amp, bass, engine and
+effects are synthesised here. The first run copies the hits it needs to samples.npz next to this file. Apple allows
+those recordings in your own music but not passing them on by themselves, so samples.npz must stay out of git.
+
+Needs macOS with GarageBand's sounds, numpy and clang. 150 BPM, guitars tuned down to a low F. A bar is 1.6 s. Riffs
+and drum patterns are written as text, one character per 16th note, under "the tune".
 """
 import ctypes, os, subprocess, sys, tempfile, wave
 import numpy as np
@@ -23,11 +27,6 @@ void svf(const double*x,double*y,const double*fc,double q,long n,int mode){
     double g=tan(M_PI*f/48000.0),a1=1/(1+g*(g+k)),a2=g*a1,a3=g*a2,v3=x[i]-s2;
     double v1=a1*s1+a2*v3,v2=s2+a2*s1+a3*v3; s1=2*v1-s1; s2=2*v2-s2;
     y[i]= mode==0? v2 : mode==1? k*v1 : x[i]-k*v1-v2;}}
-void pluck(double*y,const double*exc,double period,double damp,double bright,long n){
-  static double d[8192]; int L=(int)(period-0.5); double fr=period-0.5-L; double last=0,ap=0,apx=0;
-  double c=(1-fr)/(1+fr); for(int i=0;i<L;i++) d[i]=exc[i]; int p=0;
-  for(long i=0;i<n;i++){double v=d[p]; double lp=bright*v+(1-bright)*last; last=v; lp*=damp;
-    double o=c*lp+apx-c*ap; apx=lp; ap=o; d[p]=o; y[i]=v; if(++p>=L)p=0;}}
 void comp(const double*lev,double*g,long n,double thr,double ratio,double att,double rel){
   double e=0; for(long i=0;i<n;i++){double c=lev[i]>e?att:rel; e=c*e+(1-c)*lev[i];
     double db=10*log10(e+1e-12); g[i]= db>thr? pow(10,-(db-thr)*(1-1/ratio)/20):1;}}
@@ -99,34 +98,134 @@ def supersaw(m, n, cents=16, width=0.9):
     return out / 3
 
 
-# ---- drums
-def metal(n, decay, hp):
-    t = T(n)
-    f = np.array([2051, 3047, 3719, 4583, 5417, 6997.0])
-    out = []
-    for k in range(2):
-        s = sum(np.sign(np.sin(TAU * q * (1 + 0.004 * k) * t + rng.random() * 6)) for q in f) / 6
-        out.append(filt(0.5 * s + 0.8 * noise(n), hp, 0.8, "hp"))
-    return np.stack(out) * np.exp(-t / decay)
+# ------------------------------------------------------------------ recorded hits, from the library GarageBand installs
+LIB = "/Library/Application Support/Logic/"
+KIT = LIB + "Sampler Instruments/03 Drums & Percussion/04 Drum Kit Designer/Drum Kit Designer/Stereo/SoCal Kit.exs"
+STRAT = LIB + "Sampler Instruments/08 Guitars/Vintage Strat.exs"
+CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "samples.npz")   # Apple's licence: use in music, never share raw
 
 
-hat = lambda v=1.0: v * metal(sec(0.07), 0.016, 8500)
-ohat = lambda v=1.0: v * metal(sec(0.22), 0.07, 7000)
-ride = lambda v=1.0: v * metal(sec(0.4), 0.13, 5200)
-crash = lambda v=1.0: v * metal(sec(2.4), 0.62, 3200)
+def read_exs(path):
+    """Zones, group names and sample names of a Logic sampler instrument."""
+    b, i, zones, groups, files = open(path, "rb").read(), 0, [], [], []
+    num = lambda c, o: int.from_bytes(c[o:o + 4], "little", signed=True)
+    while i + 84 <= len(b):
+        n, kind = num(b, i + 4), b[i + 3] & 15
+        c, name = b[i:i + 84 + n], b[i + 20:i + 84].split(b"\0")[0].decode("latin1")
+        if kind == 1 and len(c) >= 180:
+            zones.append(dict(root=c[85] + int.from_bytes(c[86:87], "little", signed=True) / 100, key=c[90], vel=c[94], soft=c[93],
+                              a=num(c, 96), z=num(c, 100), group=num(c, 172), file=num(c, 176)))
+        elif kind == 2:
+            groups.append(name)
+        elif kind == 3:
+            files.append(name)
+        i += 84 + n
+    return zones, groups, files
 
 
-def darbuka(kind, v=1.0):
-    n = sec(0.35 if kind == "D" else 0.14)
-    t = T(n)
-    if kind == "D":
-        x = np.sin(TAU * np.cumsum(92 + 60 * np.exp(-t / 0.02)) / SR) * np.exp(-t / 0.11)
-        x += 0.2 * filt(noise(n), 700, 1, "bp") * np.exp(-t / 0.01)
-    else:
-        f = 1150 if kind == "T" else 860
-        x = (np.sin(TAU * f * t) + 0.6 * np.sin(TAU * f * 1.59 * t)) * np.exp(-t / 0.018) * 0.5
-        x += 0.9 * filt(noise(n), 3200, 0.9, "bp") * np.exp(-t / 0.022)
-    return v * x
+def read_caf(name):
+    hit = next(os.path.join(d, name) for d, _, f in os.walk(LIB + "EXS Factory Samples") if name in f)
+    tmp = f"{_d}/{abs(hash(name))}.wav"
+    subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEF32", hit, tmp], check=True)
+    b, i = open(tmp, "rb").read(), 12
+    os.remove(tmp)
+    while True:
+        k, n = b[i:i + 4], int.from_bytes(b[i + 4:i + 8], "little")
+        if k == b"fmt ":
+            ch, sr = int.from_bytes(b[i + 10:i + 12], "little"), int.from_bytes(b[i + 12:i + 16], "little")
+        if k == b"data":
+            return np.frombuffer(b[i + 8:i + 8 + n], "<f4").reshape(-1, ch).T.astype(float), sr
+        i += 8 + n + (n & 1)
+
+
+def cut(x, sr, a, z, seconds):
+    """One hit, at 48 kHz, starting exactly on its attack and faded at the end."""
+    s = x[:, a:min(z, a + int(seconds * sr) + sr // 10)]
+    n = s.shape[1]
+    m = int(n * SR / sr)
+    s = np.fft.irfft(np.fft.rfft(s, n)[:, : min(n, m) // 2 + 1], m) * m / n
+    p = np.abs(s).max(0)
+    s = s[:, max(0, int(np.argmax(p > 0.06 * p.max())) - 24):][:, : sec(seconds)]
+    f = min(s.shape[1] // 3, sec(0.25))
+    s[:, -f:] *= np.linspace(1, 0, f) ** 2
+    s[:, :12] *= np.linspace(0, 1, 12)
+    return s
+
+
+def build_bank():
+    from concurrent.futures import ThreadPoolExecutor
+    out = {}
+    zones, _, files = read_exs(KIT)
+    gz, groups, gfiles = read_exs(STRAT)
+    with ThreadPoolExecutor(7) as ex:
+        au = list(ex.map(read_caf, files + gfiles))
+    grp = lambda n: read_exs(KIT)[1].index(n)
+    want = {"kick": (36, None, 6, 0.45), "snare": (38, None, 6, 0.7), "tom1": (48, None, 4, 0.8), "tom2": (47, None, 4, 0.9), "tom3": (43, None, 4, 1.0),
+            "crashL": (49, None, 3, 1.5), "crashR": (57, None, 3, 1.5), "ride": (59, None, 4, 1.2), "hat": (42, grp("AnKit2:HH:o1:Pr"), 5, 0.3),
+            "half": (46, grp("AnKit2:HH:o4:Pr"), 5, 0.45), "open": (46, grp("AnKit2:HH:o7:Pr"), 4, 0.9)}
+    for name, (key, g, count, length) in want.items():
+        zs = [z for z in zones if z["key"] == key and (g is None or z["group"] == g)]
+        zs = sorted(zs, key=lambda z: -z["vel"])[:count]
+        hits = [cut(*au[z["file"]], z["a"], z["z"], length) for z in zs]
+        top = max(np.abs(h).max() for h in hits)
+        for i, h in enumerate(hits):
+            out[f"{name}/{i}"] = (h / top).astype("f4")
+        if name == "snare":
+            soft = [z for z in zones if z["key"] == key and 25 < z["vel"] < 75][:4]
+            for i, z in enumerate(soft):
+                h = cut(*au[z["file"]], z["a"], z["z"], 0.3)
+                out[f"ghost/{i}"] = (h / np.abs(h).max()).astype("f4")
+    for kind, gs, vel in (("open_g", (0, 1, 2), 127), ("mute_g", (8, 9, 10), 127)):
+        for string, g in enumerate(gs):
+            for z in gz:
+                if z["group"] == g and z["vel"] == vel:
+                    h = cut(*au[-1], z["a"], z["z"], 3.6 if kind == "open_g" else 0.9)[0]
+                    out[f"{kind}/{string}/{z['root']:.2f}"] = (h / np.sqrt((h[: sec(0.2)] ** 2).mean()) * 0.2).astype("f4")
+    np.savez(CACHE, **out)
+
+
+if not os.path.exists(CACHE):
+    build_bank()
+BANK = {k: v.astype(float) for k, v in np.load(CACHE).items()}
+TAKES = {n: [BANK[k] for k in BANK if k.startswith(n + "/")] for n in {k.split("/")[0] for k in BANK if not k[:5] in ("open_", "mute_")}}
+for _n, _f in (("hat", 5500), ("half", 5500), ("open", 5000), ("ride", 3500), ("crashL", 500), ("crashR", 500)):
+    TAKES[_n] = [filt(filt(x, _f, 0.7, "hp"), _f, 0.7, "hp") for x in TAKES[_n]]        # no bell-like ringing
+_turn = {}
+
+
+def true_pitch(x, m):
+    """What a recorded string really sounds at, near its nominal note m: a hard-picked string starts sharp."""
+    x = x[sec(0.01): sec(0.01) + sec(0.35)]
+    X = np.abs(np.fft.rfft(x * np.hanning(len(x)), 1 << 19))
+    f = np.fft.rfftfreq(1 << 19, 1 / SR)
+    off, wt = [], []
+    for h in (1, 2, 3, 4, 5):
+        q = (f > h * hz(m - 0.6)) & (f < h * hz(m + 0.6))
+        off.append(12 * np.log2(f[q][X[q].argmax()] / (h * hz(m))))
+        wt.append(X[q].max())
+    return m + np.average(off, weights=wt)
+
+
+STRINGS = {}                                       # (muted?, string) -> [(real pitch, recording)]
+for _k in BANK:
+    if _k[:5] in ("open_", "mute_"):
+        _kind, _s, _m = _k.split("/")
+        STRINGS.setdefault((_kind == "mute_g", int(_s)), []).append((true_pitch(BANK[_k], float(_m)), BANK[_k]))
+
+
+def hit(name, v=1.0):
+    """The next recorded take of a drum, so repeated hits are never identical."""
+    _turn[name] = _turn.get(name, -1) + 1
+    return v * TAKES[name][_turn[name] % len(TAKES[name])]
+
+
+def retune(x, semis):
+    r = 2 ** (semis / 12)
+    p = np.arange(int((len(x) - 4) / r)) * r + 1
+    i = p.astype(int)
+    f = p - i
+    a, b, c, d = x[i - 1], x[i], x[i + 1], x[i + 2]
+    return b + 0.5 * f * (c - a + f * (2 * a - 5 * b + 4 * c - d + f * (3 * (b - c) + d - a)))
 
 
 # ---- pitched voices
@@ -171,98 +270,58 @@ def growl(m, gate, cycles, v=1.0, vowel=0):
     return v * np.stack([y + side, y - side]) * edge
 
 
-def oud(m, gate, v=1.0):
-    n = gate + sec(0.5)
-    out = 0
-    for det, g in ((0, 1), (0.07, 0.8)):          # two strings per course
-        per = SR / hz(m + det)
-        exc = filt(noise(4096), 3800)
-        exc = exc - 0.8 * np.roll(exc, int(per * 0.18))
-        y = np.empty(n)
-        C.pluck(P(y), P(np.ascontiguousarray(exc)), D(per), D(0.9945), D(0.62), L_(n))
-        out = out + g * y
-    out = out + 0.7 * filt(out, 330, 1.5, "bp")
-    e = np.where(np.arange(n) < gate, 1, np.exp(-(np.arange(n) - gate) / (0.09 * SR)))
-    return v * filt(out, 110, 0.7, "hp") * e * np.clip((n - np.arange(n)) / 900, 0, 1)
-
-
-# ---- metal drums
+# ---- drums: recorded hits, with a synthetic punch under the kick
 def mkick(v=1.0):
-    """Short, clicky kick that stays clear at ten hits a second."""
     n = sec(0.2)
     t = T(n)
-    f = 52 + 95 * np.exp(-t / 0.018) + 900 * np.exp(-t / 0.003)
-    x = np.tanh(2.6 * np.sin(TAU * np.cumsum(f) / SR) * np.where(t < 0.03, 1, np.exp(-(t - 0.03) / 0.045)))
-    x += 0.9 * filt(noise(n), 3800, 0.9, "bp") * np.exp(-t / 0.0045)
-    return v * x * np.clip((n - np.arange(n)) / 900, 0, 1)
+    f = 50 + 90 * np.exp(-t / 0.018) + 700 * np.exp(-t / 0.003)
+    x = np.tanh(2.4 * np.sin(TAU * np.cumsum(f) / SR) * np.where(t < 0.03, 1, np.exp(-(t - 0.03) / 0.045)))
+    x = np.stack([x, x]) * np.clip((n - np.arange(n)) / 900, 0, 1)
+    k = hit("kick")
+    k = k + 1.3 * filt(filt(k, 2500, 0.7, "hp"), 9000)
+    out = np.zeros((2, max(n, k.shape[1])))
+    out[:, :n] += 0.62 * x
+    out[:, : k.shape[1]] += 0.9 * np.tanh(1.6 * k)
+    return v * out
 
 
 def msnare(v=1.0):
-    n = sec(0.42)
-    t = T(n)
-    p = TAU * np.cumsum(196 + 170 * np.exp(-t / 0.010)) / SR
-    body = (np.sin(p) + 0.5 * np.sin(1.69 * p)) * np.exp(-t / 0.075)
-    air = np.stack([filt(noise(n), 1700, 0.7, "hp") for _ in range(2)]) * (np.exp(-t / 0.105) + 1.2 * np.exp(-t / 0.006))
-    return v * np.tanh(1.9 * (0.85 * body + 0.6 * air))
+    s = hit("snare")
+    s = np.tanh(2.6 * (s + 0.5 * filt(s, 190, 1.0, "bp") + 0.35 * filt(s, 4500, 0.7, "hp")))
+    return v * s
 
 
 def tom(k, v=1.0):
     """k = 1 (high) to 4 (floor)."""
-    f0, d = ((212, 0.12), (160, 0.15), (121, 0.19), (86, 0.25))[k - 1]
-    n = sec(4 * d)
-    t = T(n)
-    x = np.sin(TAU * np.cumsum(f0 * (1 + 0.65 * np.exp(-t / 0.028))) / SR) * np.exp(-t / d)
-    x = np.tanh(2.0 * x) + 0.5 * filt(noise(n), 2600, 0.8, "bp") * np.exp(-t / 0.008)
-    return v * x * np.clip((n - np.arange(n)) / 1500, 0, 1)
+    x = hit(f"tom{min(k, 3)}")
+    if k == 4:
+        x = np.stack([retune(c, -4) for c in x])
+    return v * np.tanh(1.8 * (x + 0.6 * filt(x, 110 if k > 2 else 160, 0.9, "bp")))
 
 
-china = lambda v=1.0: v * np.tanh(2.2 * metal(sec(0.9), 0.20, 1900))
+crash = lambda v=1.0: v * hit(("crashL", "crashR")[_turn.get("crashL", 0) > _turn.get("crashR", 0)])
 
 
-def anvil(v=1.0, f0=523.0):
-    """A struck steel bar: the overtones of a free bar, each dying at its own speed."""
-    n = sec(0.9)
-    t = T(n)
-    ch = []
-    for k in (1.0, 1.006):
-        x = sum(a * np.sin(TAU * f0 * k * r * t + r) * np.exp(-t / d) for r, a, d in
-                ((1, 0.5, 0.20), (2.756, 0.65, 0.20), (5.404, 0.8, 0.12), (8.933, 0.5, 0.06), (13.34, 0.3, 0.03)))
-        ch.append(x + 1.5 * filt(noise(n), 5200, 0.8, "bp") * np.exp(-t / 0.004))
-    return v * np.stack(ch) * np.clip((n - np.arange(n)) / 3000, 0, 1)
-
-
-# ---- guitars: plucked strings, recorded dry; the amp comes afterwards, on the whole track
+# ---- guitars: a recorded electric guitar, plugged straight in; the amp comes afterwards, on the whole track
 def guitar(notes, gate, mute=False, v=1.0):
-    """Two takes of a power chord (left, right), each with its own pick noise, tuning and timing."""
+    """Two takes of a power chord (left, right), each from different recordings where possible."""
     rel = sec(0.006 if mute else 0.02)
     n = gate + rel
     out = np.zeros((2, n + 160))
-    tau, bright = (0.045, 0.56) if mute else (1.7, 0.70)
     for side in (0, 1):
         late = int(rng.integers(0, 150))
-        for m in notes:
-            per = SR / hz(m + rng.normal(0, 0.03))
-            exc = filt(noise(4096), 2600 if mute else 5200)
-            exc = exc - 0.85 * np.roll(exc, int(per * 0.13))
-            exc -= exc[: int(per)].mean()
-            y = np.empty(n)
-            C.pluck(P(y), P(np.ascontiguousarray(exc)), D(per), D(np.exp(-per / SR / tau)), D(bright), L_(n))
-            out[side, late:late + n] += y * np.clip((n - np.arange(n)) / rel, 0, 1) * np.clip(np.arange(n) / 20, 0, 1)
-    return v * filt(out, 45, mode="hp") / len(notes) ** 0.5
-
-
-def squeal(m, gate, v=1.0):
-    """Pinch harmonic with wide vibrato."""
-    t = T(gate)
-    f = hz(m - 1.5 * np.exp(-t / 0.04) + 0.45 * np.sin(TAU * 6 * t) * np.clip(t / 0.12, 0, 1))
-    x = saw(f, gate) * np.clip(t / 0.01, 0, 1) * np.clip((gate - np.arange(gate)) / 2500, 0, 1)
-    return v * np.stack([x, np.roll(x, 90)])
+        for string, m in enumerate(notes):
+            near = sorted(STRINGS[mute, min(string, 2)], key=lambda r: abs(r[0] - m))
+            pitch, take = near[side % min(2, len(near))]
+            x = retune(take, m - pitch + rng.normal(0, 0.03))[:n]
+            out[side, late:late + len(x)] += x * np.clip((n - np.arange(len(x))) / rel, 0, 1)
+    return v * out / len(notes) ** 0.5
 
 
 def amp(x):
     """High-gain amp and a 4x12 cabinet. Distorts at 4x the sample rate so no false tones fold back."""
-    x = filt(filt(x, 95, 0.7, "hp"), 9000)
-    x = x + 1.6 * filt(x, 780, 0.7, "bp")
+    x = filt(filt(x, 120, 0.7, "hp"), 7500)
+    x = x + 1.5 * filt(x, 780, 0.7, "bp")
     n, out = x.shape[1], []
     for c in x:
         m = 1 << int(np.ceil(np.log2(n)))
@@ -270,11 +329,21 @@ def amp(x):
         Y = np.zeros(2 * m + 1, complex)
         Y[: m // 2 + 1] = X
         u = np.fft.irfft(Y, 4 * m) * 4
-        u = np.tanh(2.4 * np.tanh(6.5 * u) + 0.22) - np.tanh(0.22)
+        u = np.tanh(2.4 * np.tanh(7.0 * u) + 0.22) - np.tanh(0.22)
         out.append(np.fft.irfft(np.fft.rfft(u)[: m // 2 + 1], m)[:n] / 4)
     y = filt(np.stack(out), 82, 0.8, "hp")
-    y = y + 0.8 * filt(y, 125, 1.1, "bp") - 0.42 * filt(y, 480, 0.8, "bp") + 0.75 * filt(y, 2700, 1.0, "bp")
+    y = y + 0.8 * filt(y, 125, 1.1, "bp") - 0.42 * filt(y, 480, 0.8, "bp") + 1.0 * filt(y, 2300, 0.8, "bp")
     return filt(filt(y, 5000, 0.75), 5600, 0.75)
+
+
+def wall(root, gate, v=1.0):
+    """The unbroken bed of noise and low fifths behind the drops."""
+    e = adsr(gate, 0.004, 9, 1, 0.05)
+    n = len(e)
+    x = sum(supersaw(m, n, 24, 0.75) for m in (root, root + 7, root + 12, root + 19)) / 2
+    grit = np.stack([filt(noise(n), 1300, 0.6, "bp") for _ in range(2)])
+    x = np.tanh(2.2 * filt(x, 2400, 0.8) * (1 + 1.6 * grit))
+    return v * filt(filt(x + 0.9 * filt(x, 2000, 0.8, "bp"), 150, 0.7, "hp"), 6500) * e
 
 
 # ---- race sounds and effects
@@ -313,12 +382,6 @@ def gears(n, count=8):
     return np.stack([x, np.concatenate([np.zeros(300), x[:-300]])]) * np.linspace(0.35, 1, len(f)) ** 1.3
 
 
-def beep(m, dur, v=1.0):
-    n = sec(dur)
-    p = TAU * hz(m) * T(n)
-    return v * (np.sin(p) + 0.28 * np.sin(3 * p) + 0.1 * np.sin(5 * p)) * np.clip(np.arange(n) / 200, 0, 1) * np.clip((n - np.arange(n)) / 1800, 0, 1)
-
-
 def riser(n, v=1.0):
     u = np.linspace(0, 1, n)
     x = np.stack([filt(noise(n), 350 * 28 ** u, 1.3, "bp") for _ in range(2)])
@@ -337,12 +400,11 @@ def impact(v=1.0):
 # ------------------------------------------------------------------ mixer
 # level in dB, how much a kick ducks it, reverb and echo sends
 BUS = {
-    "kick":   (-9.2, 0.00, 0.02, 0.00), "snare": (-8.9, 0.00, 0.16, 0.00), "toms":   (-13.3, 0.00, 0.12, 0.00),
-    "cym":    (-20.3, 0.00, 0.05, 0.00), "hats":  (-15.6, 0.00, 0.03, 0.00), "anvil":  (-16.1, 0.00, 0.16, 0.10),
-    "perc":   (-4.6, 0.00, 0.14, 0.04), "gtr":   (-21.1, 0.12, 0.05, 0.00), "radio":  (-25.2, 0.00, 0.10, 0.00),
-    "bass":   (-13.4, 0.35, 0.00, 0.00), "sub":   (-14.8, 0.60, 0.00, 0.00), "growl":  (-13.8, 0.20, 0.04, 0.00),
-    "oud":    (-12.4, 0.00, 0.12, 0.06), "pad":   (-8.0, 0.00, 0.15, 0.00), "fx":     (-14.3, 0.10, 0.18, 0.00),
-    "engine": (-19.0, 0.00, 0.12, 0.00), "beep":  (-14.8, 0.00, 0.16, 0.06),
+    "kick":   (-4.3, 0.00, 0.02, 0.00), "snare": (-3.9, 0.00, 0.17, 0.00), "toms":   (-7.7, 0.00, 0.12, 0.00),
+    "cym":    (-8.4, 0.00, 0.05, 0.00), "hats":  (-9.1, 0.00, 0.03, 0.00), "gtr":    (-19.7, 0.12, 0.05, 0.00),
+    "radio":  (-21.3, 0.00, 0.10, 0.00), "bass":  (-14.3, 0.35, 0.00, 0.00), "sub":    (-13.9, 0.55, 0.00, 0.00),
+    "wall":   (-15.1, 0.40, 0.08, 0.00), "growl": (-13.8, 0.20, 0.04, 0.00), "pad":    (-7.6, 0.00, 0.15, 0.00),
+    "fx":     (-15.3, 0.10, 0.18, 0.00), "engine": (-19.0, 0.00, 0.12, 0.00),
 }
 
 
@@ -399,7 +461,7 @@ class Mix:
     def __init__(self, seconds):
         self.n = sec(seconds)
         self.b = {k: np.zeros((2, self.n + 4 * SR)) for k in BUS}
-        self.kicks, self.cues, self.level = [], [], [(0, 0.0)]
+        self.kicks, self.cues, self.level, self.edits, self.quiet = [], [], [(0, 0.0)], [], []
 
     def add(self, bus, at, x, g=1.0, pan=0.0):
         at = int(at)
@@ -418,6 +480,10 @@ class Mix:
     def ride(self, a, b, db0, db1):
         """Fade the whole mix from db0 to db1 between samples a and b, then back to 0 dB."""
         self.level += [(a - 1, 0.0), (a, db0), (b, db1), (b + 1, 0.0)]
+
+    def edit(self, kind, at, length, arg):
+        """A glitch on the finished mix: stutter (repeat the first arg samples), chop (on and off every arg samples), stop (tape stop)."""
+        self.edits.append((kind, int(at), int(length), int(arg)))
 
     def cue(self, at, what):
         self.cues.append((at / SR, what))
@@ -441,6 +507,8 @@ class Mix:
             if name == "radio":
                 x = filt(filt(amp(x), 700, 0.8, "hp"), 1900, 0.8)
             x = x * (1 - dk * duck) * 10 ** (level / 20)
+            for a, b in self.quiet if name != "engine" else ():       # the held breath before a drop: only the car is left
+                x[:, a:b] *= np.clip(1 - np.arange(b - a) / sec(0.05), 0, 1) ** 2
             self.stems[name] = x
             dry += x
             rev += r * x
@@ -455,6 +523,19 @@ class Mix:
         y = dry + wet * (1 - 0.45 * duck)
         y = y * 10 ** (np.convolve(np.interp(np.arange(n), *zip(*self.level)), np.ones(480) / 480, "same") / 20)
         y = y + 0.38 * filt(y, 5000, mode="hp")        # a little air on top
+        for kind, at, ln, arg in self.edits:
+            x = y[:, at:at + ln].copy()
+            if kind == "stutter":
+                one = x[:, :arg] * np.clip(np.minimum(np.arange(arg), arg - np.arange(arg)) / 70, 0, 1)
+                x = np.tile(one, ln // arg + 1)[:, :ln]
+            elif kind == "chop":
+                on = (np.arange(ln) // arg % 2 == 0).astype(float)
+                x = x * np.clip(np.convolve(on, np.ones(90) / 90, "same"), 0, 1)
+            else:
+                u = np.arange(ln) / ln
+                x = x[:, ((u - u * u / 2) * ln).astype(int)] * (1 - u) ** 0.5
+            f = np.clip(np.minimum(np.arange(ln), ln - np.arange(ln)) / 100, 0, 1)
+            y[:, at:at + ln] = y[:, at:at + ln] * (1 - f) + x * f
         low = filt(y, 110)                             # keep the bottom in mono
         y = y - low + low.mean(0)
         y = filt(y, 26, mode="hp")[:, : self.n]
@@ -485,9 +566,14 @@ class Mix:
 # riffs:  0 = palm-muted low F     F G A B N C D E = power chord (G = G flat, N = B natural, D = D flat, E = E flat)
 #         - = let it ring          lower case = the same chord picked again on every 16th         . = silence
 CHORD = {"F": 41, "G": 42, "A": 44, "B": 46, "N": 47, "C": 36, "D": 37, "E": 39}
-VEL = {"X": 1.0, "x": 0.78, "o": 0.5}
-RIFF = ["00F-00G-00F-0GA-", "00F-00G-00N-B-A-", "00F-00G-00F-0GA-", "0000G---0000N---",
-        "000000F-000000G-", "000000F-0000N-B-", "000000F-000000G-", "G---N---0000A-G-"]
+VEL = {"X": 1.0, "x": 0.6, "o": 0.45}
+# the groove: half-time, with the snare pushed off the beat (two bars)
+KICK = ["X.....x.X..x....", "X..x......X...x."]
+SNARE = ["....X.........X.", "......X.....X..."]
+GHOST = ["..o....o..o.....", ".o..o....o....o."]
+RIFF = ["F-----0-0--0G---", "F--0--N---0---0-", "F-----0-0--0G---", "F--0--N---A---G-",
+        "000000F-000000G-", "000000N-0000F-0-", "000000F-000000G-", "0000A-A-0000G-G-"]
+BED = "FFFGFFAG"
 DJENT = ["0..0..0...0.0...", "0..0..0...N---G-", "0..0..00..0.0000", "G---N---00000000"]
 FAST = ["0000F-0000G-00F-", "0000F-0000N-B-A-", "0000F-0000G-00F-", "ggggggggaaaaaaaa",
         "dddddddddddddddd", "eeeeeeeeeeeeeeee", "ccccccccccccC---"]
@@ -503,7 +589,7 @@ def riff(mx, at, bars, bus="gtr", v=1.0, low=True):
             j += 1
         q, ln = at + i * STEP, (j - i) * STEP
         if c == "0":
-            root, x = 29, guitar((29, 36, 41), int(0.66 * STEP), True, 1.25 * v)
+            root, x = 29, guitar((29, 36, 41), int(0.72 * STEP), True, 1.25 * v)
         elif c in ".-":
             i = j
             continue
@@ -512,14 +598,26 @@ def riff(mx, at, bars, bus="gtr", v=1.0, low=True):
             x = guitar((root, root + 7, root + 12), int(ln - 0.05 * STEP), False, v)
         mx.add(bus, q, x)
         if low:
-            gate = int(0.70 * STEP) if c == "0" else int(ln - 0.06 * STEP)
-            mx.add("bass", q, bass(root, gate, 2600), v)
-            mx.add("sub", q, sub(root if root < 36 else root - 12 if root > 40 else root, gate - 300), v)
+            mx.add("bass", q, bass(root, int(0.75 * STEP) if c == "0" else int(ln - 0.06 * STEP), 2200), v)
         i = j
 
 
-def beat(mx, at, k="", s="", t="", ch="", cr="", r="", h="", oh="", a="", v=1.0):
-    """One bar of drums: kick, snare, toms, china, crash, ride, hats, anvil."""
+def low_end(mx, at, roots, v=1.0, bed=1.0):
+    """One long sub note per bar, tied over when the root stays, and the wall of sound on top."""
+    i = 0
+    while i < len(roots):
+        j = i + 1
+        while j < len(roots) and roots[j] == roots[i]:
+            j += 1
+        m, n = CHORD[roots[i]], (j - i) * BAR
+        mx.add("sub", at + i * BAR, sub(m - 12 if m > 40 else m, n - 900), v)
+        if bed:
+            mx.add("wall", at + i * BAR, wall(m if m > 40 else m + 12, n - 900), bed)
+        i = j
+
+
+def beat(mx, at, k="", s="", g="", t="", cr="", r="", h="", half="", oh="", v=1.0):
+    """One bar of drums: kick, snare, ghost notes, toms, crash, ride, closed / half-open / open hats."""
     for i in range(16):
         q = at + i * STEP
         on = lambda p: VEL.get(p[i], 0) * v if i < len(p) else 0
@@ -527,32 +625,23 @@ def beat(mx, at, k="", s="", t="", ch="", cr="", r="", h="", oh="", a="", v=1.0)
             mx.kick(q, on(k))
         if on(s):
             mx.add("snare", q, msnare(), on(s))
+        if on(g):
+            mx.add("snare", q, hit("ghost"), 0.30 * v)
         if i < len(t) and t[i] in "1234":
             n = int(t[i])
-            mx.add("toms", q, tom(n), v * (1 if i % 4 == 0 else 0.8), (-0.6, -0.2, 0.25, 0.55)[n - 1])
-        if on(ch):
-            mx.add("cym", q, china(), 0.8 * on(ch), 0.0)
+            mx.add("toms", q, tom(n), v * (1 if i % 4 == 0 else 0.8))
         if on(cr):
             mx.add("cym", q, crash(), on(cr))
         if on(r):
-            mx.add("cym", q, ride(), 0.7 * on(r))
-        if on(h):
-            mx.add("hats", q, hat(), on(h), 0.3)
-        if on(oh):
-            mx.add("hats", q, ohat(), on(oh), 0.3)
-        if on(a):
-            mx.add("anvil", q, anvil(1.0, (523, 440)[i % 8 > 3]), on(a), 0.35 if i % 8 > 3 else -0.35)
+            mx.add("cym", q, hit("ride"), 0.55 * on(r))
+        for p, name, lv in ((h, "hat", 0.8), (half, "half", 0.8), (oh, "open", 0.9)):
+            if on(p):
+                mx.add("hats", q, hit(name), lv * on(p))
 
 
-def hand_drums(mx, at, pattern, v=1.0):
-    for i, c in enumerate(pattern):
-        if c != ".":
-            mx.add("perc", at + i * STEP, darbuka(c.upper()), v * {"D": 1.0, "T": 0.8, "k": 0.45}[c], {"D": 0, "T": 0.3, "k": -0.35}[c])
-
-
-def reverse_crash(mx, at, g=0.5):
-    x = crash()[:, : sec(1.5)][:, ::-1] * np.linspace(0, 1, sec(1.5)) ** 1.5
-    mx.add("fx", at - x.shape[1], x, g)
+def reverse_crash(mx, at, g=0.6):
+    x = crash()[:, ::-1]
+    mx.add("fx", at - x.shape[1], x * np.linspace(0, 1, x.shape[1]) ** 1.5, g)
 
 
 def roll(mx, a, b, g0=0.2, g1=0.85):
@@ -564,138 +653,141 @@ def roll(mx, a, b, g0=0.2, g1=0.85):
         t += 2 * STEP if u < 0.4 else STEP if u < 0.85 else STEP // 2
 
 
+def start_light(mx, at, v):
+    """One of the five lights: a deep, short slam."""
+    mx.kick(at, 1.0)
+    mx.add("toms", at, tom(4), 1.3 * v)
+    x = impact()[:, : sec(0.7)]
+    mx.add("fx", at, x * np.linspace(1, 0, x.shape[1]) ** 1.5, 1.0 * v)
+    mx.add("gtr", at, guitar((29, 36, 41), int(2.6 * STEP), False, 1.2 * v))
+    mx.add("sub", at, sub(29, int(2.6 * STEP)), 1.1 * v)
+    mx.add("cym", at, crash()[:, : sec(0.35)] * np.linspace(1, 0, sec(0.35)) ** 1.5, 0.7 * v)
+
+
 def intro(mx, at, bars):
-    mx.cue(at, "Intro: toms, hand drums and steel; the riff heard as if over team radio")
-    mx.ride(at, at + bars * BAR - 1, -4.0, -3.0)
-    riff(mx, at, RIFF[:bars], "radio", low=False)
+    mx.cue(at, "Intro: low rumble, toms, the riff heard as if over team radio")
+    mx.ride(at, at + bars * BAR - 1, -4.5, -3.0)
+    riff(mx, at, [RIFF[b % 4] for b in range(bars)], "radio", low=False)
     for b in range(bars):
-        o, v = at + b * BAR, 0.55 + 0.12 * b
-        beat(mx, o, k="X.....x.........", t=("4..4..4.4..4.3..", "4..4..4.4..3.2.1")[b % 2], a=("X.........o.....", "X.........o...x.")[b % 2], v=v)
-        hand_drums(mx, o, "D.kkT.k.D.kkT.kk", 0.5 + 0.12 * b)
-        if b >= 2:
-            beat(mx, o, h="o.x.o.x.o.x.o.x.")
-    mx.add("pad", at, pad((29, 41, 48), bars * BAR, 200, 800, 1.0, 1.2))
-    mx.add("sub", at, sub(29, bars * BAR - 2000), 0.5)
+        beat(mx, at + b * BAR, k="X.........x.....", t=("4..4....4.4.....", "4..4....4..3.44.", "4..4..4.4.4..3..", "4.44..4.4.443322")[b], v=0.6 + 0.12 * b,
+             h="" if b < 2 else "..x...x...x...x.")
+    mx.add("pad", at, pad((29, 41, 48), bars * BAR, 160, 700, 1.0, 1.2))
+    mx.add("sub", at, sub(29, bars * BAR - 2000), 0.6)
     reverse_crash(mx, at + bars * BAR)
 
 
 def lights(mx, at, bars):
-    """Build-up; the last three bars are the start lights: five beeps, two beats of nothing, go."""
+    """Build-up; the last three bars are the start lights: five slams, two beats of nothing, go."""
     mx.cue(at, "Build: toms and chugs")
     first = at + (bars - 3) * BAR
     hold, go = first + 10 * BEAT, at + bars * BAR
-    mx.ride(at, hold, -5.5, -2.5)
+    mx.ride(at, hold, -5.0, -2.5)
     mx.add("cym", at, crash(), 0.8)
-    riff(mx, at, ["F-------00G-----", "F-------00N-----", "0.0.0.0.0.0.0.0.", "000.000.000.000.", "00000000........"][-bars:])
-    kicks = ["X...X...X...X...", "X...X...X...X...", "X.x.X.x.X.x.X.x.", "X.xxX.xxX.xxX.xx", "XxxxXxxx........"][-bars:]
-    toms = ["4.4.3.4.4.4.3.2.", "4.4.3.4.4.3.2.1.", "4434443444344434", "4434433422332211", "44332211........"][-bars:]
+    pre = bars - 3
+    riff(mx, at, ["F-------0.0.G---", "F-----0.0.0.N---"][-pre:] + ["....0.0.....0.0.", "....0.00....0000", "....0000........"])
+    kicks = ["X...X...X...X...", "X...X...X...X..."][-pre:] + ["....x.......x...", "....x.x.....x.x.", "....xxxx........"]
+    toms = ["4.4.3.4.4.4.3.2.", "4.4.3.4.4.3.2.1."][-pre:] + ["...44.4....44.4.", "...4444.4..44444", "...44444........"]
     for b in range(bars):
-        beat(mx, at + b * BAR, k=kicks[b], t=toms[b], a="x.......x......." if b < bars - 1 else "x...x...", v=0.7 + 0.3 * b / (bars - 1))
-    roll(mx, first, hold)
+        beat(mx, at + b * BAR, k=kicks[b], t=toms[b], half="x.x.x.x.x.x.x.x." if b < pre else "", v=0.75 + 0.25 * b / (bars - 1))
+    roll(mx, first, hold, 0.12, 0.8)
     mx.add("fx", at, riser(hold - at), 0.9)
     for i in range(5):
-        mx.add("beep", first + i * 2 * BEAT, beep(84, 0.24))
+        start_light(mx, first + i * 2 * BEAT, 0.8 + 0.06 * i)
         mx.cue(first + i * 2 * BEAT, f"Start light {i + 1}")
+    mx.quiet.append((hold, go - 24))
     mx.cue(hold, "Everything stops, car approaching")
-    mx.add("engine", go - sec(1.0), flyby(1.0, 1.8, 310, 1), 1.7)
-    mx.add("beep", go, beep(89, 0.5), 0.7)
+    mx.add("engine", go - sec(0.9), flyby(0.9, 1.8, 310, 1), 1.6)
 
 
 def drop(mx, at, bars=8, skip=0):
-    mx.cue(at, "DROP: lights out, riff and drums, car passes left to right")
-    mx.add("fx", at, impact(), 1.3)
-    riffs = RIFF[skip:skip + bars]
-    riff(mx, at, riffs)
-    for b, r in enumerate(riffs):
-        o, n = at + b * BAR, b + skip
-        fill = b % 4 == 3
-        if n < 4:                                      # kick locked to the palm mutes
-            k = "".join("X" if c == "0" and i % 2 == 0 or i % 8 == 0 else "x" if c == "0" else "." for i, c in enumerate(r))
-            beat(mx, o, k=k, s="....X.......X..." if not fill else "....X...X.......", oh="X.x.X.x.X.x.X.x.",
-                 cr="X..............." if b % 2 == 0 else "", a="..........x....." if b % 2 else "", t="" if not fill else "..........112234")
-        else:                                          # double kick all the way
-            beat(mx, o, k="XxxxXxxxXxxxXxxx", s="....X.......X..." if not fill else "....X...X.X.....", ch="X...X...X...X..." if not fill else "X...X...........",
-                 r="..x...x...x...x.", a="....o.......x...", cr="X" if b % 4 == 0 else "", t="" if not fill else "...........12344")
-        if fill:
-            mx.add("gtr", o + 4 * STEP, squeal(84, 4 * STEP), 0.10)
+    mx.cue(at, "DROP: lights out, half-time groove and wall of sound, car passes left to right")
+    mx.add("fx", at, impact(), 1.4)
+    riff(mx, at, RIFF[skip:skip + bars])
+    low_end(mx, at, BED[skip:skip + bars])
+    for b in range(bars):
+        o, n, last = at + b * BAR, b + skip, b % 4 == 3
+        k, s = KICK[b % 2], SNARE[b % 2]
+        if n >= 4:                                     # same groove, double kick filling every gap
+            k = "".join("X" if c == "X" else "x" if s[i] == "." else "." for i, c in enumerate(k))
+        beat(mx, o, k=k, s=s, g=GHOST[b % 2] if n < 4 else "", half="x.X.x.X.x.X.x.X." if n < 4 else "", oh="" if n < 4 else "X.x.X.x.X.x.X.x.",
+             h=".x.x.x.x.x.x.x.x", cr="X..............." if b % 2 == 0 else "......X.........", r="" if n < 4 else "X...X...X...X...", t="" if not last else ".............344")
+        if last:
+            mx.edit("stutter", o + 14 * STEP, 2 * STEP, STEP // 2)
+        elif b % 4 == 1:
+            mx.edit("chop", o + 14 * STEP, 2 * STEP, STEP // 4)
     if bars > 4:
         mx.cue(at + 4 * BAR, "Double kick starts")
-        mx.add("fx", at + 4 * BAR, impact(), 0.7)
+        mx.add("fx", at + 4 * BAR, impact(), 0.8)
 
 
 def breakdown(mx, at, bars=4):
-    mx.cue(at, "Drums alone: hand drums, toms, steel; room for a voice or stats")
-    mx.add("cym", at, crash(), 0.8)
-    mx.add("fx", at, impact(), 0.8)
-    hand = ("D.T.k.T.D.kkT.k.", "D.T.k.T.D.k.TkTk", "DkT.kkT.D.kkT.kk", "DkTkkkTkDkTkTkTk")
-    toms = ("4.....4...4.....", "4.....4...3.2.1.", "4..4..4.4..4....", "4..4..3.44332211")
-    steel = ("....x.......x...", "....x.......x.o.", "....x..o....x...", "....x..o....x.xx")
-    strum = "0..0..1.0..0.1.."                         # muted oud, used as a drum: two notes only
+    mx.cue(at, "Drums alone over a low rumble; room for a voice or stats")
+    mx.add("cym", at, crash(), 0.9)
+    mx.add("fx", at, impact(), 0.9)
+    toms = ("4..4..4...4.3...", "4..4..4...4.3.2.", "4.44..4.4.4.3.3.", "4.44.44.4.443322")
     for b in range(bars):
-        o = at + b * BAR
-        hand_drums(mx, o, hand[b], 0.9 + 0.05 * b)
-        beat(mx, o, k="X.........x.....", t=toms[b], a=steel[b], h="..o...o...o...o.", v=0.85)
-        for i, c in enumerate(strum):
-            if c != ".":
-                mx.add("oud", o + i * STEP, oud(41 + int(c), int(0.7 * STEP)), 0.8)
-        mx.add("sub", o, sub(29, BAR - 2500), 0.6)
-        mx.add("pad", o, pad((29, 41, 48), BAR - 2500, 300 + 80 * b, 420 + 100 * b, 0.8, 0.1))
-    roll(mx, at + 3 * BAR + 8 * STEP, at + bars * BAR, 0.15, 0.5)
-    reverse_crash(mx, at + bars * BAR, 0.4)
+        beat(mx, at + b * BAR, k="X..x..x...X.....", t=toms[b], s="............X...", g="....o..o......o.", h="XxxxXxxxXxxxXxxx", half="..X...X...X...X.", v=0.85)
+    low_end(mx, at, "FFFF"[:bars], 0.7, 0)
+    mx.add("pad", at, pad((29, 41, 48), bars * BAR - 2500, 220, 520, 1.0, 0.1))
+    roll(mx, at + (bars - 1) * BAR + 8 * STEP, at + bars * BAR - 3 * STEP, 0.15, 0.5)
+    mx.edit("stop", at + bars * BAR - 3 * STEP, 3 * STEP, 0)
 
 
 def build(mx, at, bars=4):
     mx.cue(at, "Second build: engine goes up through eight gears")
     go = at + bars * BAR
     hold = go - 2 * BEAT
-    mx.ride(at, hold, -5.5, -2.5)
+    mx.ride(at, hold, -5.0, -2.5)
     mx.add("engine", at, gears(hold - at), 1.5)
-    mx.add("cym", at, crash(), 0.7)
+    mx.add("cym", at, crash(), 0.8)
     riff(mx, at, ["0.......0.......", "0...0...0...0...", "0.0.0.0.0.0.0.0.", "00000000........"])
     for b, (k, t) in enumerate((("X...X...X...X...", "4..4..4.4..4..4."), ("X...X...X...X...", "4.4.3.4.4.4.3.4."),
                                 ("X.x.X.x.X.x.X.x.", "4434443444344434"), ("XxxxXxxx........", "44332211........"))):
-        beat(mx, at + b * BAR, k=k, t=t, a="x.......x......." if b < 3 else "x...x...", v=0.75 + 0.08 * b)
+        beat(mx, at + b * BAR, k=k, t=t, v=0.75 + 0.08 * b)
     roll(mx, at + BAR, hold)
     mx.add("fx", at, riser(hold - at), 1.0)
+    mx.quiet.append((hold, go - 24))
     mx.cue(hold, "Everything stops, car approaching")
-    mx.add("engine", go - sec(1.0), flyby(1.0, 1.8, 330, -1), 1.7)
-    for i in (2, 4, 6):                                # stick count-in
-        mx.add("anvil", hold + i * STEP, anvil(1, 880)[:, : sec(0.12)] * np.linspace(1, 0, sec(0.12)), 0.5)
+    mx.add("engine", go - sec(0.9), flyby(0.9, 1.8, 330, -1), 1.6)
 
 
 def djent(mx, at, bars=4, first_drop=True):
-    mx.cue(at, "DROP: half-time breakdown, kick locked to the guitars" + (", car passes right to left" if first_drop else ""))
-    mx.add("fx", at, impact(), 1.5)
+    mx.cue(at, "DROP: breakdown, kick locked to the guitars" + (", car passes right to left" if first_drop else ""))
+    mx.add("fx", at, impact(), 1.6)
     pats = DJENT[-bars:]
     riff(mx, at, pats, v=1.3)
     for b, p in enumerate(pats):
         o, last = at + b * BAR, b == bars - 1
         beat(mx, o, k="".join("X" if c not in ".-" else "." for c in p), s="........X......." if not last else "........X...X.XX",
-             ch="X...X...X...X...", cr="X" if b == 0 else "", a="...x..o......x.." if b % 2 == 0 else "...x......o.....", t="" if not last else ".........1122344")
-        mx.add("snare", o + 8 * STEP, msnare(), 0.35)
+             oh="X...X...X...X...", cr="X.......X......." if b % 2 == 0 else "........X.......", t="" if not last else ".........1122344")
+        for i, c in enumerate(p):
+            if c not in ".-":
+                m = 29 if c == "0" else CHORD[c]
+                mx.add("sub", o + i * STEP, sub(m - 12 if m > 40 else m, int((1.6 if c == "0" and p[i + 1:i + 2] == "." else 0.9) * STEP)), 1.0)
         for s, ln in {0: ((4, 2), (13, 3)), 1: ((4, 2), (7, 1)), 2: ((4, 2), (8, 2)), 3: ()}[b + 4 - bars]:
             mx.add("growl", o + s * STEP, growl(41, int(0.95 * ln * STEP), 0 if ln < 3 else 3, 1.0, ln < 3))
-    mx.add("gtr", at + (bars - 1) * BAR + 4 * STEP, squeal(83, 4 * STEP), 0.10)
+        if b % 2 == 0 and not last:
+            mx.edit("stutter", o + 13 * STEP, 3 * STEP, STEP // 2)
     reverse_crash(mx, at + bars * BAR)
 
 
 def finale(mx, at):
-    mx.cue(at, "Finale: full speed, double kick")
-    mx.add("fx", at, impact(), 1.2)
+    mx.cue(at, "Finale: full speed, double kick, wall of sound")
+    mx.add("fx", at, impact(), 1.3)
     n = len(FAST)
     riff(mx, at, FAST)
+    low_end(mx, at, "FFFADEC", 1.0, 1.0)
     for b in range(n):
         o = at + b * BAR
         if b < 3:
-            beat(mx, o, k="XxxxXxxxXxxxXxxx", s="....X.......X...", ch="X...X...X...X...", r="..x...x...x...x.", cr="X" if b == 0 else "", a="..........x.....")
+            beat(mx, o, k="XxxxXxxxXxxxXxxx", s="....X.......X...", oh="X.x.X.x.X.x.X.x.", r="X...X...X...X...", cr="X" if b != 1 else "")
         elif b < 6:                                    # blast beat: kick and snare alternate on 16ths
-            beat(mx, o, k="X.x.X.x.X.x.X.x.", s=".x.x.x.x.x.x.x.x", r="X.x.X.x.X.x.X.x.", cr="X.......X.......", a="x.......x.......")
+            beat(mx, o, k="X.x.X.x.X.x.X.x.", s=".x.x.x.x.x.x.x.x", r="X.x.X.x.X.x.X.x.", cr="X.......X.......")
         else:
-            beat(mx, o, k="XxxxXxxxXxxxX...", s="X..X..X.........", t="........11223...", cr="X...........X...", ch="....X...X.......", a="............X...")
-        if b in (0, 1, 2):
-            hand_drums(mx, o, "..T.k.T...kkT.k.", 0.35)
+            beat(mx, o, k="XxxxXxxxXxxxX...", s="X..X..X.........", t="........11223...", cr="X...........X...", oh="....X...X.......")
+    mx.edit("stutter", at + 2 * BAR + 14 * STEP, 2 * STEP, STEP // 2)
     mx.cue(at + 3 * BAR, "Blast beat")
-    mx.add("fx", at + 3 * BAR, impact(), 0.7)
+    mx.add("fx", at + 3 * BAR, impact(), 0.8)
     mx.add("fx", at + (n - 1) * BAR, riser(BAR), 0.7)
     reverse_crash(mx, at + n * BAR)
 
@@ -703,9 +795,11 @@ def finale(mx, at):
 def ending(mx, at):
     mx.cue(at, "Final hit: logo / bot name")
     mx.add("fx", at, impact(), 1.8)
-    beat(mx, at, k="X", s="X", ch="X", cr="X", a="o", t="4")
+    beat(mx, at, k="X", s="X", cr="X", t="4")
+    mx.add("cym", at, hit("crashR"), 0.8)
     n = sec(2.1)
-    mx.add("gtr", at, guitar((29, 36, 41, 48), n) * np.clip((n + sec(0.02) + 160 - np.arange(n + sec(0.02) + 160)) / sec(1.6), 0, 1), 1.2)
+    x = guitar((29, 36, 41), n)
+    mx.add("gtr", at, x * np.clip(1 - np.arange(x.shape[1]) / sec(1.9), 0, 1), 1.2)
     mx.add("bass", at, bass(29, sec(1.3), 2200) * np.linspace(1, 0, sec(1.3) + sec(0.015)), 0.9)
     mx.add("sub", at, sub(29, sec(1.2)) * np.linspace(1, 0, sec(1.2) + sec(0.03)), 1.0)
 

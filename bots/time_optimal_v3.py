@@ -1873,10 +1873,10 @@ def drive(state):
         brk = min(1.0, -a_req / abrk, max(circ, share * 0.95 * grip) / abrk)
         full = 250e3 * ers.get("limit", 1.0) / m / v
         if room and v > 15.0:
-            tyre = max(0.0, -a_req - full)                       # what the generator cannot do
-            if tyre <= 5.9 and min(tyre, circ) + full >= brk * abrk - 1e-6 or min(circ, 5.9) + full > brk * abrk:
+            rest = max(0.0, -a_req - full)                       # what the generator cannot do
+            if rest <= 5.9 and min(rest, circ) + full >= brk * abrk - 1e-6 or min(circ, 5.9) + full > brk * abrk:
                 e_gen = -min(1.0, -a_req / full)
-                thr, brk = -min(tyre, circ, 5.9) / 6.0, 0.0
+                thr, brk = -min(rest, circ, 5.9) / 6.0, 0.0
     pedals = thr, brk
     herr = wrap(h - th)
     turned = abs(herr) > 1.2 and v < 25.0

@@ -54,9 +54,12 @@ WAY_H, WAY_N = 8.0, 40  # m between the nodes of such a way, and how many
 WAY_W = 0.03  # how firmly it keeps clear of a car
 WAY_M = 0.35  # m of room beyond SIDE it plans for
 MORE = 0.3   # m, extra room to other cars asked of a change of plan
-CRASH = 70.0  # m, what touching another car costs
+CRASH = 100.0  # m, what touching another car costs in a rollout, times the chance of it
+NEAR, NEAR_Q = 4.0, 4  # times that when it would come within NEAR_Q steps: such a touch really happens, and costs about 570 m
 SOFT = 1.1   # m over which the chance of touching goes from none to certain
 SWAY = 9.0   # m/s, fastest a rival is expected to move sideways
+CB, CBM = 0.85, 40.0  # behind a car: share of the grip left over in the bend that we count on for braking, and m/s2 at most
+REACT = 0.5  # s before that braking counts: a car can also move in front of us, or brake, when we do not expect it
 CAPS = 0.6  # largest share of the grip taken from steering to brake for a car ahead
 PASS = 4.0  # m, what having got past a car is worth
 LANES = (-7.2, -4.8, -2.4, 0.0, 2.4, 4.8, 7.2)
@@ -389,8 +392,11 @@ def _finish_line(pl, n):
     N1 = (np.roll(n, -1) - np.roll(n, 1)) / (cl + np.roll(cl, 1))
     CENTRE.update(N=pl.N, px=cxs.tolist(), py=cys.tolist(), dx=cdx.tolist(), dy=cdy.tolist(), l=cl.tolist(), k=ck.tolist(),
                   hd=np.unwrap(np.arctan2(cdy, cdx)).tolist())
-    LINE.update(ka=np.asarray(k), na=np.asarray(n), kca=np.asarray(ck), n1a=np.asarray(N1), ua=np.asarray(V) ** 2, surf=sf.tolist(), n1=N1.tolist(), kc=ck.tolist(), worth=pl.worth.tolist(), price=pl.price, n=n.tolist(), px=px.tolist(), py=py.tolist(), dx=dx.tolist(), dy=dy.tolist(), l=l.tolist(),
-                k=k.tolist(), hd=hd.tolist(), U=(V * V).tolist(), T=T, N=pl.N, src=list(pl.src), val=list(pl.val))
+    ck = np.asarray(ck)                                       # the track is given to the centimetre: without this, paths beside the line have kinks
+    ck = smooth(np.concatenate([ck[-8:], ck, ck[:8]]), (1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0))[8:-8]
+    LINE.update(ka=np.asarray(k), na=np.asarray(n), kca=ck, n1a=np.asarray(N1), ua=np.asarray(V) ** 2, surf=sf.tolist(), n1=N1.tolist(), kc=ck.tolist(), worth=pl.worth.tolist(), price=pl.price, n=n.tolist(), px=px.tolist(), py=py.tolist(), dx=dx.tolist(), dy=dy.tolist(), l=l.tolist(),
+                k=k.tolist(), hd=hd.tolist(), U=(V * V).tolist(), T=T, N=pl.N, src=list(pl.src), val=list(pl.val),
+                pwm=np.asarray(pl.pw) / pl.m)
 
 
 def install(pl, me):
@@ -724,6 +730,7 @@ class Arc:
         A = (1 + ARC_A) * F.T @ F
         b = -F.T @ (k[1:M + 1] + (1 + ARC_A) * fix)
         lo, hi = -ARC_R - n[2:M], ARC_R - n[2:M]
+        lo, hi = np.minimum(lo, 0.0), np.maximum(hi, 0.0)    # the line itself is always allowed
         W, tgt = np.zeros(M - 2), np.zeros(M - 2)
         for _ in range(5):                                  # push back inside the road where it runs out
             z = np.linalg.solve(A + np.diag(W), b + W * tgt)
@@ -1184,6 +1191,7 @@ def rivals(state, j, v, y_me):
     XS, YS = np.empty((STEPS, C)), np.empty((STEPS, C))
     pm, dg = P["power"] / P["mass"], P["k_drag"] * 0.95
     slow = ratio < 0.6
+    front = g0[None, :] > g0[:, None] + 4.0
     for q in range(STEPS):
         t = (q + 1) * DT
         ic = ((s0 + x - g0) / CELL).astype(int) % nc
@@ -1207,9 +1215,23 @@ def rivals(state, j, v, y_me):
             yk = np.where(b & (y0 > y_me), np.maximum(yk, np.minimum(y0, y_me + SIDE)), np.where(b, np.minimum(yk, np.maximum(y0, y_me - SIDE)), yk))
         last = y0 if q == 0 else YS[q - 1]
         yk = np.clip(yk, last - SWAY * DT, last + SWAY * DT)
+        if C > 1:                                            # a car with another one in front of it is held up by it
+            f = np.where(front & (np.abs(yk[None, :] - yk[:, None]) < 2.2), x[None, :] - CAR_LEN - 1.0, 1e9)
+            m = f.argmin(axis=1)
+            f = f[row, m]
+            vq = np.where(f < x, np.minimum(vq, vq[m]), vq)
+            x = np.minimum(x, np.maximum(f, x - 3.0))
         XS[q], YS[q] = x, yk
     X_, Y_ = XS.T.tolist(), YS.T.tolist()
     return [(g, o["speed"], o["lateral_offset"], X_[c], Y_[c], o) for c, (g, o) in enumerate(near)], XS, YS
+
+
+def smooth(k, w=(1.0, 2.0, 3.0, 2.0, 1.0)):
+    """Running average along the last axis."""
+    m = len(w) // 2
+    p = np.concatenate([np.repeat(k[..., :1], m, -1), k, np.repeat(k[..., -1:], m, -1)], -1)
+    n = k.shape[-1]
+    return sum(a * p[..., i:i + n] for i, a in enumerate(w)) / sum(w)
 
 
 def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D):
@@ -1219,9 +1241,10 @@ def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D):
     Returns arrays: score, too fast by, metres beyond the usable road, contact cost, steering demand."""
     N, M, K_ = LINE["N"], 40, len(opts)
     step = int(D / 4.0)
-    jj = (j + step * np.arange(M)) % N
+    MF = M * step                                            # paths are worked out every 4 m, driven every D
+    jj = (j + np.arange(MF)) % N
     n, k0, kc, n1 = LINE["na"][jj], LINE["ka"][jj], LINE["kca"][jj], LINE["n1a"][jj]
-    X = np.arange(M) * D
+    X = np.arange(MF) * 4.0
     def quint(q, x0):
         c = np.array([a.c for a in q]).T[:, :, None]
         L = np.array([a.L for a in q])[:, None]
@@ -1239,7 +1262,7 @@ def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D):
         r1 = -30 * t * t * (1 - t) ** 2 / L
         r2 = -60 * t * (1 - t) * (1 - 2 * t) / (L * L)
         w, w1, w2 = w * r, w1 * r + w * r1, w2 * r + 2 * w1 * r1 + w * r2
-    o_, k, seen = np.zeros((K_, M)), np.repeat(k0[None], K_, 0), {}
+    o_, k, seen = np.zeros((K_, MF)), np.repeat(k0[None], K_, 0), {}
     for q, a in enumerate(opts):
         a = a[0]
         if a.o is not None and a.xo < a.o.L:
@@ -1256,20 +1279,27 @@ def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D):
     dy_ = y - n
     yy = n + o_ + w * dy_
     k = k + w * (kc / np.maximum(0.4, 1 - kc * y) + y2 - k) + w2 * dy_ + 2 * w1 * (y1 - n1)
+    ak = np.abs(smooth(k))
+    if step > 1:                                             # back to the coarse grid, with the sharpest bend near each point
+        ak = np.maximum(ak[:, ::step], np.maximum(ak[:, 1::step], np.concatenate([ak[:, :1], ak[:, step - 1:-1:step]], 1)))
+        jj, n, kc = jj[::step], n[::step], kc[::step]
+        yy, w, o_, X = yy[:, ::step], w[:, ::step], o_[:, ::step], X[::step]
     st = np.maximum(0.4, 1 - kc * yy)
-    ak = np.abs(k)
     mo = (np.abs(w) > 1e-6) | (np.abs(o_) > 0.05)
     out = np.where(mo, np.abs(yy) - np.maximum(ROOM, np.abs(n) + 0.05), -1.0)[:, :max(4, int(2.2 * v / D))].max(axis=1)
     muy = np.where(np.abs(yy) < 7.5, mu, 0.92 * mu)
     den = ak - muy * dn
     cu = np.where(den > 1e-6, muy * P["g"] / np.maximum(den, 1e-6), 14400.0)
     cu = np.minimum(cu, 14400.0)
-    ds = 2.0 * D * 0.85 * mu * st
     g_ = P["g"]
     cl = [None] * M
     cl[M - 1] = c1 = np.minimum(cu[:, M - 1], 1.1 * float(LINE["ua"][jj[M - 1]]))
-    for i in range(M - 2, -1, -1):
-        cl[i] = c1 = np.minimum(cu[:, i], c1 + ds[:, i] * (g_ + dn * c1))
+    d2, sk = 2.0 * D * st, SCRUB * ak * ak
+    for i in range(M - 2, -1, -1):                           # brake no harder than the bend leaves grip for
+        a_, la = mu * (g_ + dn * c1), c1 * ak[:, i + 1]
+        f = 0.95 * np.sqrt(np.maximum(a_ * a_ - la * la, 0.09 * a_ * a_)) + (amax[1] + sk[:, i + 1] * np.sqrt(c1)) * c1
+        cl[i] = c1 = np.minimum(cu[:, i], c1 + d2[:, i] * f)
+    pwm, sk = LINE["pwm"][jj], sk.ravel()
     lim = np.sqrt(np.array(cl).T)
     over = v - lim[:, 0]
     m = max(2, int(40.0 / D) + 1)
@@ -1298,7 +1328,11 @@ def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D):
         l0 = lim[b]
         vl = l0 + (lim[b + 1] - l0) * f
         si = st_[b]
-        vn = np.maximum(np.minimum(vq + (np.minimum(12.8, amax[0] / np.maximum(vq, 1.0)) - amax[1] * vq * vq) * DT, vl), vq - 40.0 * DT)
+        v2 = vq * vq
+        a_ = mu * (g_ + dn * v2)
+        la = v2 * ak_[b]
+        f = np.minimum(np.minimum(12.8, pwm[i] / np.maximum(vq, 1.0)), 0.97 * np.sqrt(np.maximum(a_ * a_ - la * la, 0.0025 * a_ * a_)))
+        vn = np.maximum(np.minimum(vq + (f - amax[1] * v2 - sk[b] * v2 * vq) * DT, vl), vq - 40.0 * DT)
         xn = x + vn * DT / si
         if C:
             z = xn / D
@@ -1322,7 +1356,7 @@ def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D):
                 m_ = np.minimum(hold, need).min(axis=0)
                 low = np.maximum(vq - ab * DT, 0.0)
                 hit = back & (need < low - 0.5)
-                late = 1.0 if q < 7 else 7.0 / q
+                late = NEAR if q < NEAR_Q else 1.0 if q < 7 else 7.0 / q
                 risk = np.maximum(risk, late * np.where(hit, np.clip((SIDE + 0.5 - dy) / SOFT, 0.0, 1.0), 0.0).max(axis=0))
                 vn = np.minimum(vn, np.maximum(m_, low))
                 xn = x + vn * DT / si
@@ -1417,7 +1451,8 @@ def round_cars(j, v, y_me, amax, cars, XS, YS):
     x, vq, xs = 0.0, v, []
     N, U = LINE["N"], LINE["U"]
     for q in range(STEPS):                                   # how far we would get on the line
-        vq = min(vq + (min(12.8, amax[0] / max(vq, 1.0)) - amax[1] * vq * vq) * DT, max(vq - 30.0 * DT, math.sqrt(U[(j + int((x + vq * DT) / 4.0)) % N])))
+        pw = LINE["pwm"][(j + int(x / 4.0)) % N]
+        vq = min(vq + (min(12.8, pw / max(vq, 1.0)) - amax[1] * vq * vq) * DT, max(vq - 30.0 * DT, math.sqrt(U[(j + int((x + vq * DT) / 4.0)) % N])))
         x += vq * DT
         xs.append(x)
     xs = np.array(xs)
@@ -1587,6 +1622,7 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax):
             jj = (j + int(v * t / 4.0)) % N
             use = max(use, min(v * v, LINE["U"][jj]) * abs(path.at(v * t, K[jj], KC[jj], NL[jj], N1[jj])[2]))
     fb = max(4.0, min(FOLLOW_B, 0.6 * math.sqrt(max(0.0, grip * grip - min(use, grip) ** 2))))
+    fbl = max(fb, min(CBM, CB * math.sqrt(max(0.0, grip * grip - min(use, grip) ** 2))))
     seen = CAR.get("seen") or {}
     CAR["seen"] = {q[5]["name"]: q[1] for q in cars}
     for g, vo, yo, xs, ys, o in cars:
@@ -1608,7 +1644,7 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax):
             gap = g - CAR_LEN - GAP
             ve = vo + 3.0 * max(-2.5, min(0.0, vo - seen.get(o["name"], vo)))      # already braking: it will be slower
             cap = min(cap, ve - fb * 0.12 + math.sqrt((fb * 0.12) ** 2 + 2 * fb * gap) if gap > 0 else ve - 1.0)
-        for q in range(min(STEPS, int(v / fb / DT) + 1)):   # be able to stay behind it wherever it is going to be in our way
+        for q in range(min(STEPS, int(v / fbl / DT) + 1)):   # be able to stay behind it wherever it is going to be in our way
             xq = xs[q] - CAR_LEN - GAP
             if v * (q + 1) * DT < xq - 2.0:
                 continue
@@ -1617,7 +1653,7 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax):
                 side = min(side, abs(path_y(xq) - yo) + 0.4)
             if side < SIDE - 0.25:
                 t = (q + 1) * DT
-                cap = min(cap, max(0.0, xq / t + 0.5 * fb * t))
+                cap = min(cap, max(0.0, xq / t + 0.5 * max(fb * t, fbl * max(0.0, t - REACT) ** 2 / t)))
                 if xq < 0:
                     break
     return cap, air
@@ -1773,6 +1809,14 @@ def drive(state):
     LS = LN
     if shifting:
         LS, CL = {}, CENTRE["l"]
+        PK = []                                              # offset and bend of the path, the bend smoothed like in explore()
+        for i in range(H):
+            jj = (j + i) % N
+            d0, _, kk = mv.at(i * 4.0 + 2.0, K[jj], KC[jj], NL[jj], N1[jj])
+            PK.append((d0, kk))
+        z = [q[1] for q in PK]
+        z = z[:1] * 2 + z + z[-1:] * 2
+        PK = [(q[0], (z[i] + z[i + 4] + 2.0 * (z[i + 1] + z[i + 3]) + 3.0 * z[i + 2]) / 9.0) for i, q in enumerate(PK)]
     for i in range(H - 1, -1, -1):
         jj = (j + i) % N
         dist -= 4.0
@@ -1780,7 +1824,7 @@ def drive(state):
         cg = cells[min(40, int(dist / 10.0 + 0.5))]["left" if nj > 2.5 else "right" if nj < -2.5 else "center"]["grip"] * dry_wet * MU
         kk = K[jj]
         if shifting:
-            d0, _, kk = mv.at(i * 4.0 + 2.0, kk, KC[jj], nj, N1[jj])
+            d0, kk = PK[i]
             nj += d0
             LS[jj] = CL[jj] * max(0.4, 1 - KC[jj] * nj)
             sf = 1.0 if abs(nj) < 7.5 else kerb if abs(nj) < 8.9 else P["surface"]["grass"]

@@ -407,6 +407,19 @@ full field, faster in 18 of 18 races, 2.5 % or more in 6 of them (README). Twist
 *Tried in the third pass, no gain*: waiting for several looks to agree before changing lane (halves the lane changes, not faster), a longer horizon with leaving the line only to win a place
 (2 % slower), a dearer change of lane, smaller grip margins in traffic, breaking away from a car we lean on, slipstreaming with the team mate.
 
+**Fourth pass, Dec 28-29: overtaking.** Method: one-against-one duels (30 s, starting behind an equal or slower car, 500-1000 per build, error 5-8 m), then full 22-car races. Result: 0.49 % +- 0.24 and
+0.96 % +- 0.30 on two sets of 12 unused tracks (README).
+- *A touch was far too cheap.* `CRASH` was 70 m, but the same 81 starts with and without a touch differ by 330 m of road plus 3.7 s of penalty, about 570 m in all. The bot knowingly drove into cars: 48 of 55 touches
+  were predicted as certain. Now 100 m, times 4 when it would come within 0.6 s. Pricing every touch at 300 m was no better, because most far-off "touches" never happen.
+- *Following was too timid.* It counted on 4-11 m/s2 of braking even where the bend leaves grip for far more. `CB` / `CBM` use 85 % of the grip that is left, up to 40 m/s2.
+- *But braking late needs time to react.* With `CB` alone the bot was no faster in full races (+0.10 % +- 0.40, then -0.05 % +- 0.25) and ran into the back of cars more often (1.06 per car against 0.73, then 0.82 against
+  0.53). `REACT` = 0.5 s before that braking counts brought this back to the old level (0.55 against 0.55 over 24 tracks). **Duels did not show it**: there this build looked 7 m worse than the one without it.
+- *Paths beside the line had kinks*, because the track is given to the centimetre and its bend is a second difference. They looked slower than they are. The bend is now smoothed, and paths are worked out every 4 m.
+- Knocks per car, old -> new over 24 tracks: we moved over on a car beside us 1.00 -> 0.74, a car beside us moved over 0.71 -> 0.87, into the back of a car 0.55 -> 0.55.
+
+*Tried in the fourth pass, no gain*: hanging back before a bend for a better exit (182 decisions raced both ways: 26 m worse, and worse in 72 %), a longer horizon, DRS and slipstream in the rollouts, easing off beside a car, letting a
+faster car through, spending battery to pass (-10 m +- 6, and +1 m +- 6).
+
 **What did not work**
 - Simulating a few braking shares ahead when too fast for a corner. It looked good in the knock test (worst tenth 4.3 -> 3.5 s) and won every race on fast tracks, but on tight
   tracks contacts went from 0.4-0.9 to 2.4-2.9 per car and track limits doubled. It knew neither the car ahead nor the +5 s for four wheels off, and **the knock test only measured
@@ -416,13 +429,15 @@ full field, faster in 18 of 18 races, 2.5 % or more in 6 of them (README). Twist
 
 **How big the gain is, and how not to fool yourself.** On tracks used for tuning the new version looked 1 % quicker per car; on 22 unused ones it was 0.2 %, which is within the
 margin of error. Single runs of 11 races swung by two or three wins, and two "improvements" from two runs each vanished on the next set of tracks. Compare old and new on the same
-unused tracks, at least twice, on time per car including penalties. Seeds 11-45, 71-101, 300-304, 400-402, 500-502 and 600-602 have now been looked at; use new ones for the next verdict.
+unused tracks, at least twice, on time per car including penalties. Seeds 11-45, 71-101, 300-304, 400-402, 500-502, 600-602, 701-711 and 713-736 have now been looked at; use new ones for the next verdict.
 Best test so far: both versions in the *same* races, three teams each in a 22-car field, places swapped (`tools/grid.py`, name a bot once per team). Error over 6 tracks: 4 laps 1.2 %, 12 laps 0.3-0.6 %, 50 laps 0.3 %.
 Classic is the same track whatever its seed.
 
 **Known limits**
+- It passes only slightly more often than before (57 % of duels, was 54 %, +2.4 +- 1.5). Cars that move over on us while alongside are now the most common knock.
 - In a full field it still loses about 5 % against an empty road: off its line and on the way back to it, about 25 s a race in penalties and off the road, and knocks. Once knocked,
   most of what is lost is at the limit of the physics, so avoiding knocks is what is left. Rollouts still promise 5-7 m more for a change of plan than it brings, compared with staying put.
 - In a full field loganoe's bot is usually ahead for the first few laps: it barges through and takes the penalties.
 - Rain tyres last only about 3 laps on tight tracks, so long wet races are mostly pit strategy. With rain about, stops still follow the old fixed-wear rule (`PIT_WEAR`).
+  On a busy computer the bot can fit full wets where intermediates are right: street/93, 10 laps, `BENCH_RAIN=120,400,0.9`: 740 s against 700 s (this version and the one before it alike; 9 of 9 runs on a free computer were right).
 - Not tested on the live site, only in the game's own code (including its real bot process, `runner.py`).

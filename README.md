@@ -8,15 +8,24 @@ This repo contains the bot source and a benchmark harness (`tools/bench.py`) —
 
 **Upload `bots/time_optimal_v3.py`**: it is the fastest of the bots here in every solo test, dry, wet and in qualifying.
 
-### `bots/time_optimal_v3.py` — minimum-time line, exact-model tracking, simulated traffic decisions (Dec 27 2026)
+### `bots/time_optimal_v3.py` — minimum-time line, exact-model tracking, simulated traffic decisions (Dec 29 2026)
 
 - **Line and car**: when it loads (it stops itself after 2.3 s; the game restarts a bot that is silent for 3 s) it finds a rough line that minimises lap time under a model of the game's own physics, using the kerbs, picks the fastest legal setup for that track, then refines the line for that car. It keeps improving the line during the race for the real wind, road grip, tyres and wetness.
 - **Driving**: predicts the car one control tick ahead with the game's equations and follows the line at 98.5 % of the grip that is really there. Slowest corner on technical/12: 87 → 123 km/h; on Classic: 134 → 168 km/h.
 - **Battery, tyres, stops**: spends battery where a joule saves most time; plans all remaining stops together from the most worn wheel, and follows the forecast when rain is about.
-- **Traffic**: learns where each rival drives and how fast, and simulates a few dozen paths 3.6 s ahead among them: lanes, smooth ways round a car, and ways back to the line. It leaves its line only when a car on it really costs time. Recovers from knocks, spins and being pinned to a wall.
+- **Traffic**: learns where each rival drives and how fast, and simulates a few dozen paths 3.6 s ahead among them: lanes, smooth ways round a car, and ways back to the line. It leaves its line only when a car on it really costs time. A touch is priced closer to what it really costs, and behind a slower car it follows at the distance its brakes allow, plus half a second to react. Recovers from knocks, spins and being pinned to a wall.
 - **Qualifying**: stops for softs, one lap to charge the battery, one flat-out lap, repeat. The first timed lap comes about 3.5 minutes in.
 
-**This version against the one before it (Dec 27 2026, game version `50a1b3f`).** Full 22-car field, 50 laps, standing start: three teams of each version in the same races, with one team each of loganoe's bot, `optimal_line_v3`, `neural_net_v3` and two of the game's own examples; every race run twice with the grid places swapped. Race time including penalties, on tracks not used for tuning except Classic:
+**Overtaking update against the version before it (Dec 29 2026, game version `50a1b3f`).** Full 22-car field, 10 laps, standing start, three teams of each version in the same races, grid places swapped between races, 24 tracks never used before (seeds 713-736). Race time including penalties:
+
+| Tracks | Faster by | Faster on |
+|---|---|---|
+| Seeds 713-724 (also used to choose between two builds) | 0.49 % +- 0.24 | 8 of 12 |
+| Seeds 725-736 (only used to check the choice) | **0.96 % +- 0.30** | 9 of 12 |
+
+By type, both sets together: power 0.9 %, flowing 0.9 %, mixed 0.7 %, technical 0.7 %, street 0.5 %. Per car and race: contacts 1.20 -> 0.98, track-limit hits 1.33 -> 1.16. It gets past only slightly more often: one against one it passes within 30 seconds in 57 % of 496 duels, was 54 % (+2.4 +- 1.5). Most of the gain is from fewer knocks. Alone, in the rain and in qualifying it is as fast as before. Only 10-lap races were run, not 50.
+
+**The version of Dec 27 against the one before it (game version `50a1b3f`).** Full 22-car field, 50 laps, standing start: three teams of each version in the same races, with one team each of loganoe's bot, `optimal_line_v3`, `neural_net_v3` and two of the game's own examples; every race run twice with the grid places swapped. Race time including penalties, on tracks not used for tuning except Classic:
 
 | Track type | Faster by, per track | Mean |
 |---|---|---|

@@ -539,6 +539,7 @@ def init(track, params):
     LINE["gx"] = math.log(pl.lap(g[5], g[4], False)[0] / lap0) / -math.log(0.7)      # lap time goes with grip^-gx
     pl.mus = pl.mus / 0.7
     _finish_line(pl, pl.best[1])
+    LINE["T0"] = LINE["T"]                                    # lap time on fresh mediums in the dry
 
 
 def stat_cost(l):
@@ -878,7 +879,8 @@ def rubber(me, right, front):
 WET_GRIP = {"soft": (1.06, 0.88, 0.72, 0.60, 0.52, 0.46), "medium": (1.00, 0.83, 0.68, 0.57, 0.49, 0.44),
             "hard": (0.955, 0.79, 0.65, 0.54, 0.47, 0.42), "inter": (0.86, 0.85, 0.82, 0.77, 0.71, 0.64),
             "wet": (0.76, 0.76, 0.75, 0.74, 0.72, 0.70)}      # race/weather.py: grip at wetness 0, .2, .4 ... 1
-WEAR_X = {"soft": 1.75, "medium": 1.0, "hard": 0.62, "inter": 1.8, "wet": 1.57}     # wear per lap against the medium
+WEAR_X = {"soft": 1.75, "medium": 1.0, "hard": 0.62, "inter": 1.6, "wet": 1.3}     # wear per lap against the medium, none overheated
+BEST_TEMP = {"soft": 86, "medium": 94, "hard": 101, "inter": 75, "wet": 65}     # degC; hotter tyres lose grip and wear faster
 
 
 def grip_at(c, w):
@@ -887,18 +889,51 @@ def grip_at(c, w):
     return WET_GRIP[c][i] + (WET_GRIP[c][i + 1] - WET_GRIP[c][i]) * (w - i)
 
 
-def wear_x(c, w):
-    """Wear per lap against a dry medium (rain tyres cook on a drying track)."""
+def wear_x(c, w, temp):
+    """Wear per lap against a dry medium: rain tyres cook on a drying track and at a temperature a slick is happy with, and
+    with less grip more of the lap is driven at the limit."""
     extra = 1 + 15.0 * max(0.0, 0.2 - w) if c == "inter" else 1 + 11.4 * max(0.0, 0.35 - w) if c == "wet" else 1.0
-    return WEAR_X[c] * extra
+    return WEAR_X[c] * extra * (1.45 - 0.45 * grip_at(c, w)) * (1 + 0.025 * max(0.0, temp - BEST_TEMP[c] - 10.0))
+
+
+def heat_grip(c, temp):
+    """Share of the grip left with the worst wheel at temp (the others are about 7 degC cooler)."""
+    d = temp - 7.0 - BEST_TEMP[c]
+    return 1 - np.minimum(0.27, (np.maximum(0.0, abs(d) - 8.0) / np.where(d < 0, 88.0, 67.0)) ** 2)
+
+
+def temp_at(wear, w):
+    """Temperature of the worst wheel, worn to `wear`, at wetness w. It is nearly the same on every compound; CAR["heat"] is what
+    this track and our driving put in, measured on the way."""
+    return 30.0 + CAR.get("heat", 62.0) * (1 + 0.4 * wear) * (1 - 0.25 * w)
+
+
+def wet_ahead(state, lap, first, n):
+    """Mean track wetness in each of the next n laps of `lap` seconds, from the forecast. first: s until the first of them starts."""
+    we = state.get("weather") or {}
+    w, fc = we.get("wetness", 0.0), we.get("forecast") or []
+    dry = {"cloudy": 0.6, "sunny": 1.5}.get(we.get("sky"), 1.0) * 0.0016 * (0.4 + 0.6 * min(1.0, len(state["cars"]) / 33.0))
+    ts = [0.0] + [q["in_s"] for q in fc]
+    rs = [we.get("rain", 0.0)] + [q["intensity"] if q["rain_p"] > 0.4 else 0.0 for q in fc]
+    h = lap / 4.0
+    pre = max(1, round(first / h))
+    r = np.interp((np.arange(pre + 4 * n) + 0.5) * h, ts, rs).tolist()
+    out = []
+    for q in r:
+        w += (0.004 * q * (1 - w) - dry * (1 - q) * w) * h
+        out.append(w)
+    return np.array(out[pre:]).reshape(n, 4).mean(1)
 
 
 def tyre_plan(me, state, laps_left):
     """(best compound for the next stint, is it worth stopping for right now): lap time from grip, plus the share of a
-    pit stop that each compound's life costs per lap, with the track wetness rolled forward from the forecast."""
+    pit stop that each compound's life costs per lap, with the track wetness rolled forward from the forecast.
+    Only for the first look and for dry sessions without a known length: plan_stints() and plan_rain() know better."""
     we = state.get("weather") or {}
     w, rain, fc = we.get("wetness", 0.0), we.get("rain", 0.0), we.get("forecast") or []
-    T, ex = LINE["T"], LINE["gx"]
+    T, ex, cur = LINE["T0"], LINE["gx"], me["tyre"]          # not LINE["T"]: that lap time has the wet and the worn tyres in it already
+    worn_ = 1 - 0.16 * min(0.75, me["tyre_wear"])
+    lap = T * (worn_ * grip_at(cur, w)) ** -ex               # s, how long a lap takes at present
     dry = {"cloudy": 0.6, "sunny": 1.5}.get(we.get("sky"), 1.0) * 0.0016 * (0.4 + 0.6 * min(1.0, len(state["cars"]) / 33.0))
     left = laps_left if laps_left is not None else 60
     ws, t = [], 0.0
@@ -906,20 +941,19 @@ def tyre_plan(me, state, laps_left):
         for _ in range(4):
             m = int(t / 60.0)
             r = rain if m == 0 or not fc else fc[min(len(fc), m) - 1]["intensity"] if fc[min(len(fc), m) - 1]["rain_p"] > 0.4 else 0.0
-            w += (0.004 * r * (1 - w) - dry * (1 - r) * w) * T / 4.0
-            t += T / 4.0
+            w += (0.004 * r * (1 - w) - dry * (1 - r) * w) * lap / 4.0
+            t += lap / 4.0
         ws.append(w)
     base = max(0.04, min(0.25, CAR.get("wearlap", 0.12)))
     cost = {}
     for c in WET_GRIP:
-        n = max(1.0, PIT_WEAR / (base * wear_x(c, ws[1])) - 0.4)
+        n = max(1.0, PIT_WEAR / (base * wear_x(c, ws[1], temp_at(0.4, ws[1]))) - 0.4)
         if n >= left:
             n = max(1.0, left)
-        q = [T * (0.94 * grip_at(c, x)) ** -ex for x in ws[:max(1, min(14, int(n + 0.5)))]]
+        q = [T * (0.94 * float(heat_grip(c, temp_at(0.4, x))) * grip_at(c, x)) ** -ex for x in ws[:max(1, min(14, int(n + 0.5)))]]
         cost[c] = sum(q) / len(q) + PIT_LOSS / n
     best = min(cost, key=cost.get)
-    cur = me["tyre"]
-    now = T * ((1 - 0.16 * min(0.75, me["tyre_wear"])) * grip_at(cur, ws[0])) ** -ex
+    now = T * (worn_ * float(heat_grip(cur, temp_at(me["tyre_wear"], ws[0]))) * grip_at(cur, ws[0])) ** -ex
     CAR["cost"] = cost
     return best, best != cur and now > cost[best] + 1.0
 
@@ -1050,33 +1084,117 @@ def plan_stints(wear, r, n):
     return k == 0 and n > 0, first[max(0, n - k)] if k < n else first[n]
 
 
+def learn_pace(me, wn, top, temp):
+    """What low grip really costs here, from our own lap times: log(lap / T0) = a + gx * max(0, x - x0), x = -log(grip). On twisty
+    tracks x0 is 0; on fast ones the bends stay flat out for the first tenth of lost grip. CAR["pace"] = (a, x0)."""
+    q = CAR.get("lapsum")
+    if q is None or q[0] != me["laps"]:
+        if q is not None and q[0] > 0 and CAR["tick"] - q[1] == q[2]:              # a whole lap without a stop, and not the first
+            gx, x = LINE["gx"], q[3] / q[5]
+            y = math.log(0.05 * q[2] / LINE["T0"]) - 0.7 * gx * q[4] / q[5]
+            f = CAR.setdefault("fit", [0.0, 1.0, 0.04 * 0.05, 0.05])               # two weighted means, starting from 0 and 0.04
+            a, x0 = CAR.get("pace", (0.0, 0.04))
+            if x < 0.06:
+                f[0], f[1] = 0.8 * f[0] + y - gx * max(0.0, x - x0), 0.8 * f[1] + 1.0
+            else:
+                f[2], f[3] = f[2] + x * x * (x - (y - a) / gx), f[3] + x * x
+            CAR["pace"] = (max(-0.03, min(0.1, f[0] / f[1])), max(0.0, min(0.12, f[2] / f[3])))
+        q = CAR["lapsum"] = [me["laps"], CAR["tick"], 0, 0.0, 0.0, 0]
+    q[2] += 1
+    if q[2] % 20 == 1:
+        q[3] -= math.log(grip_at(me["tyre"], wn) * float(heat_grip(me["tyre"], temp)))
+        q[4] += worn(top)
+        q[5] += 1
+
+
+def plan_rain(me, state, wear, r, n):
+    """The same with rain about: n laps to go after this one, worst wheel at `wear` by then. Every stop lap and compound is
+    compared by the total time to the flag, with the wetness each lap will have. r: worst wheel's wear per medium lap."""
+    gx, cur, s = LINE["gx"], me["tyre"], me["s"] / TRACK["length"]
+    a, x0 = CAR.get("pace", (0.0, 0.04))
+    T = LINE["T0"] * math.exp(a)
+    lap = T * (0.94 * grip_at(cur, state["weather"].get("wetness", 0.0))) ** -gx
+    ws = wet_ahead(state, lap, (1 - s) * lap, n)
+
+    def worn_np(w):                                          # worn() for arrays
+        return -0.8 * np.log(np.where(w < 0.75, 1 - 0.16 * w, np.maximum(0.42, 0.88 - 1.7 * (w - 0.75)))) - 0.2 * np.log(
+            np.where(w < 0.9375, 1 - 0.128 * w, 0.85))
+
+    def run(c, w):                                           # [laps driven][lap it starts in] -> time, from wear w
+        m = len(w)
+        A = -np.log(np.interp(ws * 5.0, np.arange(6), WET_GRIP[c]))
+        X = r * np.array([wear_x(c, q, 0.0) for q in ws.tolist()])
+        A, X, W = np.r_[A, np.full(n, 30.0)], np.r_[X, np.zeros(n)], np.r_[ws, ws]      # no laps after the flag
+        t, out = np.zeros(m), [np.zeros(m)]
+        for k in range(min(n, 24)):
+            temp = temp_at(w, W[k:k + m])
+            d = X[k:k + m] * (1 + 0.35 * w) * (1 + 0.025 * np.maximum(0.0, temp - BEST_TEMP[c] - 10.0))
+            t = t + T * np.exp(gx * (np.maximum(0.0, A[k:k + m] - np.log(heat_grip(c, temp)) - x0)
+                                     + 0.35 * (worn_np(w + 0.25 * d) + worn_np(w + 0.75 * d))))
+            w = np.minimum(1.2, w + d)
+            out.append(t)
+            if w.min() > 1.15:
+                break
+        return np.array(out)
+    names = list(WET_GRIP)
+    S = [run(c, np.zeros(n)) for c in names]
+    K = max(len(q) for q in S)
+    S = np.array([np.vstack([q, np.full((K - len(q), n), 1e9)]) for q in S])[:, 1:]      # compound, laps - 1, first lap
+    B, first = np.zeros(n + K), [cur] * (n + 1)              # best time from each lap to the flag, on the tyres to fit there
+    for i in range(n - 1, -1, -1):
+        q = S[:, :, i] + B[i + 1:i + K]
+        a = int(q.argmin())
+        first[i] = names[a // (K - 1)]
+        B[i] = q.flat[a] + PIT_LOSS
+    own = run(cur, np.array([wear]))[:, 0]
+    cost = own + B[:len(own)]
+    k = int(cost.argmin())
+    CAR["stints"] = (k, first[k], float(cost[k]))
+    return k == 0, first[k]
+
+
 def dry_ahead(weather):
     return weather.get("wetness", 0.0) < 0.03 and weather.get("rain", 0.0) < 0.01 and not any(
         q["rain_p"] > 0.3 and q["intensity"] > 0.05 for q in weather.get("forecast") or [])
 
 
-def want_pit(me, ses, weather, laps_left):
+def want_pit(me, state, weather, laps_left):
     """Box at the end of this lap? Yes if another lap after it would take the tyres over the edge."""
-    wear, s = me["tyre_wear"], me["s"] / TRACK["length"]
-    t = CAR.get("tyre")                                     # [wear at the last look, laps driven on this set]
+    wear, s, wn = me["tyre_wear"], me["s"] / TRACK["length"], weather.get("wetness", 0.0)
+    top, temp = max((q["wear"], q["temp"]) for q in me["wheels"].values()) if me.get("wheels") else (1.2 * wear, temp_at(wear, wn))
+    t = CAR.get("tyre")                                     # [wear at the last look, laps driven on this set, place, the same laps in medium laps]
     if t is None or wear < t[0] - 0.02:
-        t = CAR["tyre"] = [wear, 0.0, s]
-    t[1] += (s - t[2] + 0.5) % 1.0 - 0.5
+        t = CAR["tyre"] = [wear, 0.0, s, 0.0]
+    ds = (s - t[2] + 0.5) % 1.0 - 0.5
+    t[1] += ds
+    t[3] += ds * wear_x(me["tyre"], wn, temp)
     t[0], t[2] = wear, s
-    if t[1] > 0.6:
-        CAR["wearlap"] = wear / t[1] / wear_x(me["tyre"], weather.get("wetness", 0.0))
-    rate = 1.04 * CAR.get("wearlap", 0.12) * wear_x(me["tyre"], weather.get("wetness", 0.0))
+    if t[1] > 0.6:                                          # warmed up
+        CAR["wearlap"] = wear / t[3]
+        CAR["heat"] = CAR.get("heat", 62.0) + 0.002 * ((temp - 30.0) / ((1 + 0.4 * top) * (1 - 0.25 * wn)) - CAR.get("heat", 62.0))
+    learn_pace(me, wn, top, temp)
+    rate = 1.04 * CAR.get("wearlap", 0.12) * wear_x(me["tyre"], wn, temp_at(top, wn))
     if me["damage"] > 0.45:
         return laps_left is None or laps_left > 1
     if STINTS and laps_left is not None and me["tyre"] in ("soft", "medium", "hard") and me.get("wheels") and dry_ahead(weather):
         key = (me["laps"], int(4 * s), me["tyre"])
         if CAR.get("dp_key") != key:
             CAR["dp_key"], CAR["on"] = key, me["tyre"]
-            top = max(q["wear"] for q in me["wheels"].values())
             if t[1] > 0.6:
                 CAR["wearmax"] = top / t[1] / (1 + 0.175 * top) / WEAR_X[me["tyre"]]
             r = CAR.get("wearmax", 0.1)
             CAR["dp"] = plan_stints(top + r * WEAR_X[me["tyre"]] * (1 + 0.35 * top) * (1 - s), r, max(0, laps_left - 1))
+        CAR["tyres"] = (CAR["dp"][1], False)
+        return CAR["dp"][0]
+    if STINTS and me.get("wheels") and (laps_left is not None or not dry_ahead(weather)):      # the same with rain about
+        key, n = (me["laps"], int(4 * s), "rain"), (31 if laps_left is None else laps_left) - 1
+        if CAR.get("dp_key") != key:
+            if t[1] > 0.6:
+                CAR["wearwet"] = top / t[3] / (1 + 0.175 * top)
+            r = CAR.get("wearwet", 0.115)
+            CAR["dp_key"], CAR["dp"] = key, (False, me["tyre"])
+            if n > 0:
+                CAR["dp"] = plan_rain(me, state, top + r * wear_x(me["tyre"], wn, temp_at(top, wn)) * (1 + 0.35 * top) * (1 - s), r, n)
         CAR["tyres"] = (CAR["dp"][1], False)
         return CAR["dp"][0]
     CAR.pop("dp_key", None)
@@ -1095,7 +1213,7 @@ def want_pit(me, ses, weather, laps_left):
             return t
         n, new = laps_left - s, CAR["tyres"][0]
         if wear + 1.05 * rate * n < 0.96 and laps(me["tyre"], wear, 1.05 * rate, n) < PIT_LOSS + laps(
-                new, 0.0, rate * wear_x(new, 0.0) / wear_x(me["tyre"], 0.0), n):
+                new, 0.0, rate * wear_x(new, 0.0, temp_at(0.4, 0.0)) / wear_x(me["tyre"], 0.0, temp_at(top, 0.0)), n):
             return False                                    # a stop this late costs more than finishing on worn tyres
     return wear + rate * (2.0 - s) > PIT_WEAR + (0.06 if me["tyre"] in ("inter", "wet") else 0.0)
 
@@ -1754,7 +1872,7 @@ def drive(state):
                     if q < best:
                         best, mv = q, m_
         CAR["mv"] = mv
-    pit = want_pit(me, ses, weather, laps_left)
+    pit = want_pit(me, state, weather, laps_left)
     if not quali:
         tyre = CAR["tyres"][0]
     if quali:

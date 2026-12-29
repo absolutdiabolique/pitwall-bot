@@ -420,6 +420,19 @@ full field, faster in 18 of 18 races, 2.5 % or more in 6 of them (README). Twist
 *Tried in the fourth pass, no gain*: hanging back before a bend for a better exit (182 decisions raced both ways: 26 m worse, and worse in 72 %), a longer horizon, DRS and slipstream in the rollouts, easing off beside a car, letting a
 faster car through, spending battery to pass (-10 m +- 6, and +1 m +- 6).
 
+**Rain stops, Dec 29.** Started from full wets being fitted where intermediates are right (street/93, 10 laps, `BENCH_RAIN=120,400,0.9`: 740 s against 700 s), seen only on a busy computer.
+- *Load was the trigger, not the cause.* `tyre_plan()` had the two within 0.1-0.3 s a lap of each other for the whole wet phase; on the road wets were 4-8 s a lap slower. A car that reached the pit entry a second late went
+  round again, and the tie tipped over. It also happened in 1 of 9 runs with only each other for company, and not at all on the slow cores, seven times slower (0 of 4).
+- *Why it was a tie*: the lap time it started from was `LINE["T"]`, of the line as re-made for worn tyres in the wet (57 -> 76 s), so the wet counted twice. And tyre temperature was missing: full wets are best at 65 degC, intermediates at
+  75, and the worst wheel runs at 85-110, so on twisty tracks wets wear as fast as intermediates and lose more grip.
+- *Correcting only that made it slower*: the old rule also charged a whole stop for changing now even when one was due a lap later, and the inflated lap time had been hiding it. `plan_rain()` now does what `plan_stints()` does in the dry:
+  every stop lap and compound, by total time to the flag, with the forecast wetness of each lap. About 2 ms four times a lap (15 ms on the slow cores with 60 laps to go).
+- *What it is based on* (measured with cars forced onto one compound): temperature of the worst wheel = 30 + heat * (1 + 0.4 wear) * (1 - 0.25 wetness), the same on every compound, `heat` 52-74 by track; wear goes up 45 % of the grip lost to
+  water; lap time follows grip^-gx on twisty tracks, but on fast ones the first 8-9 % of lost grip cost nothing (`learn_pace()` learns that from our own laps). With the temperature slope at 0.25 it fitted fresh mediums on a wet track.
+- Result, old -> new: next to 8 other races 4 of 6 runs of street/93 had a car on wets -> 0 of 8; slow cores 0 of 4 -> 0 of 5; free computer 0 of 4 -> 0 of 5. Rain with both versions in the same 12-car races, 8 unused tracks x 2 patterns:
+  1.88 % +- 0.45 faster, 14 of 16 races, worst -0.1 %. Alone over 20 laps with the track drying, 6 unused tracks x 2: 1.1 %, worst -0.1 %. Dry races are the same to the last digit (4 tracks, with a clock that ticks per call instead of real time;
+  that trick makes any two builds exactly comparable).
+
 **What did not work**
 - Simulating a few braking shares ahead when too fast for a corner. It looked good in the knock test (worst tenth 4.3 -> 3.5 s) and won every race on fast tracks, but on tight
   tracks contacts went from 0.4-0.9 to 2.4-2.9 per car and track limits doubled. It knew neither the car ahead nor the +5 s for four wheels off, and **the knock test only measured
@@ -429,7 +442,7 @@ faster car through, spending battery to pass (-10 m +- 6, and +1 m +- 6).
 
 **How big the gain is, and how not to fool yourself.** On tracks used for tuning the new version looked 1 % quicker per car; on 22 unused ones it was 0.2 %, which is within the
 margin of error. Single runs of 11 races swung by two or three wins, and two "improvements" from two runs each vanished on the next set of tracks. Compare old and new on the same
-unused tracks, at least twice, on time per car including penalties. Seeds 11-45, 71-101, 300-304, 400-402, 500-502, 600-602, 701-711 and 713-736 have now been looked at; use new ones for the next verdict.
+unused tracks, at least twice, on time per car including penalties. Seeds 11-45, 71-101, 300-304, 400-402, 500-502, 600-602, 701-711, 713-736, 121-127, 131-134, 141-147, 151-158 and 161-166 have now been looked at; use new ones for the next verdict.
 Best test so far: both versions in the *same* races, three teams each in a 22-car field, places swapped (`tools/grid.py`, name a bot once per team). Error over 6 tracks: 4 laps 1.2 %, 12 laps 0.3-0.6 %, 50 laps 0.3 %.
 Classic is the same track whatever its seed.
 
@@ -438,6 +451,7 @@ Classic is the same track whatever its seed.
 - In a full field it still loses about 5 % against an empty road: off its line and on the way back to it, about 25 s a race in penalties and off the road, and knocks. Once knocked,
   most of what is lost is at the limit of the physics, so avoiding knocks is what is left. Rollouts still promise 5-7 m more for a change of plan than it brings, compared with staying put.
 - In a full field loganoe's bot is usually ahead for the first few laps: it barges through and takes the penalties.
-- Rain tyres last only about 3 laps on tight tracks, so long wet races are mostly pit strategy. With rain about, stops still follow the old fixed-wear rule (`PIT_WEAR`).
-  On a busy computer the bot can fit full wets where intermediates are right: street/93, 10 laps, `BENCH_RAIN=120,400,0.9`: 740 s against 700 s (this version and the one before it alike; 9 of 9 runs on a free computer were right).
+- Rain tyres last only about 3 laps on tight tracks, so long wet races are mostly pit strategy. Plans that take the same time still change from run to run: on street/93 one stop on lap 5 or two on laps 3 and 6, both 700 s and
+  both on intermediates.
+- The rain plan trusts the forecast as it is; it does not allow for it being vague 10-20 minutes ahead. Sessions without a known length are planned as if 30 laps were left.
 - Not tested on the live site, only in the game's own code (including its real bot process, `runner.py`).

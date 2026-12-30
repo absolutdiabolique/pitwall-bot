@@ -37,6 +37,12 @@ KERB_SOFT = 0.08      # m, blur of the asphalt/kerb grip step seen by the line o
 POLE = 0.55           # closed-loop pole (per tick) of the path-tracking law
 PIT_WEAR = 0.72    # wear we never want to drive past: grip falls off a cliff after 0.75
 PIT_LOSS = 28.5    # s, what a stop costs (lane, service and cold out-lap)
+FRESH_RACE = 1      # 1: the car that qualified starts the race knowing no more than its team mate that did not
+GRID_FIX = 1        # 1: no backing off while held on the grid, and find the car again whenever the server has moved it
+BOX_SHARE = 0  # 1: a team has one pit box for both cars; the car that would have to queue for it stays out a lap instead
+BOX_GAP = 2.0       # s between the team mate leaving the box and our reaching it, below which we count the box as taken
+REPAIR_MIN = 0.004  # damage above this is repaired at every stop: 6 s once for a wreck, against 16 % of every lap carried
+DMG_LAP = 0.0  # share of the lap time a fully damaged car loses (less downforce and power, more drag): stops are planned with it
 CAR_LEN = 5.6         # m
 SIDE = 2.55           # m between car centres that counts as clear (cars are 2.0 wide)
 LANE_ACC = 9.0       # m/s2 of sideways acceleration a lane change is sized for
@@ -486,6 +492,10 @@ def refine(state):
         CAR["ref"] = None
         for q in ("env", "keep", "tg", "run", "runlap", "lap_e"):
             CAR.pop(q, None)
+        if FRESH_RACE:                                      # and a clean memory: how the others drove on their qualifying, out
+            keep = {q: CAR[q] for q in ("tick", "zone", "cells", "ref") if q in CAR}      # and in laps, our tyre wear and pace
+            CAR.clear()                                     # on those laps, and any move we were in the middle of mislead it
+            CAR.update(keep)
     CAR["kind"] = kind
     ref = CAR.get("ref")
     need = None
@@ -1135,8 +1145,9 @@ def stint(c, w, r, n):
     return out
 
 
-def plan_stints(wear, r, n):
-    """n laps to go after this one, worst wheel at `wear` by then: (stop at the end of this lap?, compound to fit)."""
+def plan_stints(wear, r, n, dl=0.0, fix=0.0):
+    """n laps to go after this one, worst wheel at `wear` by then: (stop at the end of this lap?, compound to fit).
+    dl: s a lap lost to damage until the next stop, fix: s the repair takes there."""
     fresh = {c: stint(c, 0.0, r, n) for c in ("soft", "medium", "hard")}
     B, first = [0.0], ["hard"]
     for m in range(1, n + 1):
@@ -1149,7 +1160,7 @@ def plan_stints(wear, r, n):
         B.append(best[0])
         first.append(best[1])
     S = stint(CAR["on"], wear, r, n)
-    cost = [S[k] + (PIT_LOSS + B[n - k] if k < n else 0.0) for k in range(len(S))]
+    cost = [S[k] + dl * k + (PIT_LOSS + fix + B[n - k] if k < n else 0.0) for k in range(len(S))]
     k = min(range(len(cost)), key=cost.__getitem__)
     CAR["stints"] = (k, first[max(0, n - k)], B[n])
     return k == 0 and n > 0, first[max(0, n - k)] if k < n else first[n]
@@ -1218,7 +1229,7 @@ def plan_rain(me, state, wear, r, n):
         first[i] = names[a // (K - 1)]
         B[i] = q.flat[a] + PIT_LOSS
     own = run(cur, np.array([wear]))[:, 0]
-    cost = own + B[:len(own)]
+    cost = own + B[:len(own)] + DMG_LAP * T * me["damage"] * np.arange(len(own))      # damage is carried until the stop
     k = int(cost.argmin())
     CAR["stints"] = (k, first[k], float(cost[k]))
     return k == 0, first[k]
@@ -1248,17 +1259,18 @@ def want_pit(me, state, weather, laps_left):
     if me["damage"] > 0.45:
         return laps_left is None or laps_left > 1
     if STINTS and laps_left is not None and me["tyre"] in ("soft", "medium", "hard") and me.get("wheels") and dry_ahead(weather):
-        key = (me["laps"], int(4 * s), me["tyre"])
+        key = (me["laps"], int(4 * s), me["tyre"], int(40 * me["damage"]))
         if CAR.get("dp_key") != key:
             CAR["dp_key"], CAR["on"] = key, me["tyre"]
             if t[1] > 0.6:
                 CAR["wearmax"] = top / t[1] / (1 + 0.175 * top) / WEAR_X[me["tyre"]]
             r = CAR.get("wearmax", 0.1)
-            CAR["dp"] = plan_stints(top + r * WEAR_X[me["tyre"]] * (1 + 0.35 * top) * (1 - s), r, max(0, laps_left - 1))
+            CAR["dp"] = plan_stints(top + r * WEAR_X[me["tyre"]] * (1 + 0.35 * top) * (1 - s), r, max(0, laps_left - 1),
+                                    DMG_LAP * LINE["T"] * me["damage"], 6.0 * me["damage"])
         CAR["tyres"] = (CAR["dp"][1], False)
         return CAR["dp"][0]
     if STINTS and me.get("wheels") and (laps_left is not None or not dry_ahead(weather)):      # the same with rain about
-        key, n = (me["laps"], int(4 * s), "rain"), (31 if laps_left is None else laps_left) - 1
+        key, n = (me["laps"], int(4 * s), "rain", int(40 * me["damage"])), (31 if laps_left is None else laps_left) - 1
         if CAR.get("dp_key") != key:
             if t[1] > 0.6:
                 CAR["wearwet"] = top / t[3] / (1 + 0.175 * top)
@@ -1287,6 +1299,33 @@ def want_pit(me, state, weather, laps_left):
                 new, 0.0, rate * wear_x(new, 0.0, temp_at(0.4, 0.0)) / wear_x(me["tyre"], 0.0, temp_at(top, 0.0)), n):
             return False                                    # a stop this late costs more than finishing on worn tyres
     return wear + rate * (2.0 - s) > PIT_WEAR + (0.06 if me["tyre"] in ("inter", "wet") else 0.0)
+
+
+def box_turn(me, state, pit, urgent):
+    """Both cars of a team stop in the same box, and the second to arrive stands in the lane until the first has gone. The
+    two tell each other through state["team"] when they will reach the lane and how long they will stand; the one behind
+    then stays out another lap, unless it cannot wait (rain, heavy damage, tyres about gone, the last laps)."""
+    team, ses = state.get("team"), state.get("session") or {}
+    if not BOX_SHARE or not isinstance(team, dict):
+        return pit
+    box = team.get("box")
+    if not isinstance(box, dict):
+        box = team["box"] = {}
+    now, race, mine = ses.get("t", 0.0), ses.get("race_id"), str(me["id"])
+    old = box.get(mine)
+    old = old if isinstance(old, list) and len(old) == 5 and old[0] == race else None
+    stay = 2.7 + (6.0 * me["damage"] if me["damage"] > REPAIR_MIN else 0.0) + (me.get("penalty_s") or 0.0)
+    if me["status"] != "track":                              # in the lane: the box is ours until we are out of it
+        box[mine] = [race, now, me["status"] in ("pit_in", "boxed"), old[3] if old else now, old[4] if old else stay]
+        return pit
+    at = now + me.get("distance_to_pit_entry", 0.0) * LINE["T"] / TRACK["length"]
+    if pit and not urgent:
+        for k, q in box.items():
+            if (k != mine and isinstance(q, list) and len(q) == 5 and q[0] == race and 0.0 <= now - q[1] < 1.0 and q[2]
+                    and (q[3], k) < (at, mine) and at < q[3] + q[4] + BOX_GAP):
+                pit = False
+    box[mine] = [race, now, bool(pit), at, stay]
+    return pit
 
 
 def watch(state):
@@ -1919,6 +1958,12 @@ def drive(state):
     laps_left = ses["laps_total"] - me["laps"] if ses.get("laps_total") else None
     wn = weather.get("wetness", 0.0)
     CAR["tick"] = CAR.get("tick", -1) + 1
+    grid = GRID_FIX and ses.get("type") == "grid"                # held on the grid until the lights go out
+    at, now = CAR.get("at"), ses.get("t", 0.0)
+    CAR["at"] = (me["x"], me["y"], now)
+    if GRID_FIX and at is not None and math.hypot(me["x"] - at[0], me["y"] - at[1]) > 8.0 + 1.5 * (me["speed"] + 10.0) * max(
+            0.05, min(1.0, now - at[2])):                        # put somewhere else (the grid after qualifying, the tow truck):
+        CAR["j"] = CAR["mv"] = None                              # where it was says nothing about where it is
     if "tyres" not in CAR or CAR["tick"] % 20 == 0 and (quali or "dp_key" not in CAR):
         CAR["tyres"] = tyre_plan(me, state, laps_left)
     tyre = CAR["tyres"][0]
@@ -1930,9 +1975,10 @@ def drive(state):
         quali_step(me)
     if me.get("in_pit") or me["status"] != "track":
         CAR["j"] = CAR["mv"] = None
+        box_turn(me, state, True, True)
         out = drive_pit_lane(me)
         out.update(drs=0, ers=0.0, pit=False, tyre=tyre, release="auto", brake_bias=0.5, manual_pit=True,
-                   service={"tyres": 4, "compound": tyre, "repair": me["damage"] > 0.08})
+                   service={"tyres": 4, "compound": tyre, "repair": me["damage"] > REPAIR_MIN})
         return out
     lv = me.get("setup") or SETUP
     kd, cd, m = effects(lv)
@@ -1944,6 +1990,8 @@ def drive(state):
     x, y, h, vx, vy, mu_now, dn, cdd, pw, ext = predict(me, me.get("tailwind", 0.0), kd, cd, m)
     v = max(1.0, math.hypot(vx, vy))
     j, u, e = locate(x, y, CAR.get("j"), LINE)
+    if GRID_FIX and abs(e) > 40.0:                               # nowhere near that part of the line: look along all of it
+        j, u, e = locate(x, y, None, LINE)
     jc, uc, nc = locate(x, y, j, CENTRE)                         # the same, seen from the centreline
     CAR["j"] = j
     T = 0.05
@@ -1994,6 +2042,9 @@ def drive(state):
     pit = want_pit(me, state, weather, laps_left)
     if not quali:
         tyre = CAR["tyres"][0]
+        pit = box_turn(me, state, pit, CAR["tyres"][1] or me["damage"] > 0.25 or (laps_left is not None and laps_left <= 2)
+                       or tyre in ("inter", "wet") or me["tyre"] in ("inter", "wet")
+                       or max(q["wear"] for q in me["wheels"].values()) > 0.72 if me.get("wheels") else True)
     if quali:
         pit = CAR["run"] == "in" or me["damage"] > 0.3 or (
             me["tyre"] != tyre and grip_at(tyre, wn) > 1.03 * grip_at(me["tyre"], wn))
@@ -2086,7 +2137,7 @@ def drive(state):
         if gen:
             r = max(r, min(r, 6.0) + gen / vv)
         r += cdd * va * va
-        un = min(uc, un + 2 * LS[jj] * r)
+        un = max(1.0, min(uc, un + 2 * LS[jj] * r))
         us[i] = un
         kn = kk
 
@@ -2195,7 +2246,10 @@ def drive(state):
                 CAR["back"] = 25
     vl_ = me["vx"] * math.cos(me["heading"]) + me["vy"] * math.sin(me["heading"])
     CAR["stuck"] = stuck = CAR.get("stuck", 0) + 1 if abs(vl_) < 1.5 and me["throttle"] > 0.3 and me["speed"] < 2.5 else 0
-    if CAR["tick"] % 60 == 0:                                    # three seconds of pushing against a car that pushes back
+    if grid:                                                     # standing there with the throttle open is what the grid is:
+        CAR["stuck"] = stuck = 0                                 # backing off would have the car in reverse when the lights go out
+        CAR["back"], CAR["was"] = 0, None
+    elif CAR["tick"] % 60 == 0:                                    # three seconds of pushing against a car that pushes back
         q, CAR["was"] = CAR.get("was"), me["dist"]
         if q is not None and me["dist"] - q < 18.0 and me["speed"] < 8.0 and (me["laps"] > 0 or me["s"] > 60.0) and CAR.get("back", 0) <= 0 and any(
                 o["status"] == "track" and 0.0 < o["track_gap"] < 9.0 and abs(o["lateral_offset"] - nc) < 3.0 for o in state["cars"]):

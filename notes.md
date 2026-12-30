@@ -448,6 +448,23 @@ from the back of the grid and nothing from the front. This is the largest piece 
   1.88 % +- 0.45 faster, 14 of 16 races, worst -0.1 %. Alone over 20 laps with the track drying, 6 unused tracks x 2: 1.1 %, worst -0.1 %. Dry races are the same to the last digit (4 tracks, with a clock that ticks per call instead of real time;
   that trick makes any two builds exactly comparable).
 
+**Sixth pass, Dec 30: a race day as the site runs it.** The site showed car 1 crashing at every start and car 2 not; nothing in `tools/` could show that, because the site differs from the bench in ways that matter:
+- *One process for the whole day.* Break -> qualifying (900 s, **only each team's #1 car is driven**) -> grid (60 s + lights + a random 0.2-3 s) -> race. `race.director.Director` moves the cars to the grid by hand with status "track".
+  The bot's memory of where it was on its line (`CAR["j"]`) pointed at the place qualifying had ended; `locate()` only walks locally, the heading error came out above 1.2 rad and the "turned round" recovery put on full lock at the lights.
+  Fix (`GRID_FIX`): any jump in position the car's speed cannot explain throws that memory away, a line position more than 40 m off is searched again along the whole lap, and (`FRESH_RACE`) the race starts with car 1 knowing no more than car 2.
+- *Held on the grid with the throttle open counted as stuck*: 12 ticks, then 24 ticks of reverse, repeating. With the bench's fixed 30 s wait the phase happened to be harmless; with 30.6 s the car was in reverse at the lights (2.99 s to the line against 1.47 s).
+- *One pit box per team.* The second car waits in the lane ("X waits: Y is in the team's box"). `state["team"]` is shared by the two cars. A rule that keeps the car behind out for a lap (`BOX_SHARE`) never fires: stops come above its
+  wear threshold. Left off; a rule that pits one car a lap early is still open (worth about 0.1 %).
+- *Damage*: about 16.5 % of lap time per unit, 6 s per unit to repair, no fixed part, so repair at every stop (`REPAIR_MIN` 0.004). Planning stops around damage (`DMG_LAP`) brought nothing.
+- *`SIM.adaptive` is off unless the harness turns it on* (live servers turn it on). Without it the wheels never wear in the state the bot reads and it never pits: twelve race days of mine were worthless before I saw that.
+- Method: race days through the Director, 22 cars, two cars a team sharing a box and a `team` dict, settings drawn per team, team-level regression with race fixed effects. 18 race days x 30 laps (seeds 2720-2737): `FRESH_RACE`
+  +1.71 % +- 0.73, `GRID_FIX` +1.97 % +- 0.70 of race time; old behaviour car 1: 10 bad starts in 24, +116 s on lap 1; fixed: 1 in 132. Tyre level 7 for 4: -0.16 +- 0.35. Soak: five days of 900 s + 50 laps (2780-2784), no errors, 4 wins.
+- Where fixed cars still lose in a 22-car race: lap 1 (+1.7 s against the field's median, loganoe's cars -1.2 s: traced again, same cause as in the fifth pass: they brake 0.5-1 s later into the first bend), and laps 2-4 (+2.2 s a lap above
+  their own clean pace). A grid place is worth about 0.3 s of a 30-lap race and 0.1 finishing places against slower bots.
+- Overtaking settings once more (18 fifty-lap races, seeds 2484-2501): all eleven within +- 0.14 %. Nothing to adopt.
+- Tyre level 4 against 6, 7, 8 alone over 50 laps on ten unused tracks (seeds 2900-2909): -0.05, +0.08, +0.05 % on average, from -0.6 to +0.4 by track (a stop saved on three of ten, weight lost on all). Not changed.
+- Seeds looked at in this pass: 301-310, 2000-2119, 2200-2279, 2300-2425, 2430-2437, 2450-2465, 2466-2501, 2600-2602, 2700-2737, 2760-2762, 2780-2784, 2800-2807, 2900-2909.
+
 **What did not work**
 - Simulating a few braking shares ahead when too fast for a corner. It looked good in the knock test (worst tenth 4.3 -> 3.5 s) and won every race on fast tracks, but on tight
   tracks contacts went from 0.4-0.9 to 2.4-2.9 per car and track limits doubled. It knew neither the car ahead nor the +5 s for four wheels off, and **the knock test only measured
@@ -469,4 +486,5 @@ Classic is the same track whatever its seed.
 - Rain tyres last only about 3 laps on tight tracks, so long wet races are mostly pit strategy. Plans that take the same time still change from run to run: on street/93 one stop on lap 5 or two on laps 3 and 6, both 700 s and
   both on intermediates.
 - The rain plan trusts the forecast as it is; it does not allow for it being vague 10-20 minutes ahead. Sessions without a known length are planned as if 30 laps were left.
-- Not tested on the live site, only in the game's own code (including its real bot process, `runner.py`).
+- On the live site (Dec 30) the fixed version starts cleanly and qualifies level with every car that has no extra battery. The fastest teams there give their first car a big battery for qualifying (level 6-7, about 0.8 s a lap
+  on a fast track) and their second car a race setup; ours gives both the race setup.

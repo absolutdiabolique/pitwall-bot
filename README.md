@@ -8,13 +8,23 @@ This repo contains the bot source and a benchmark harness (`tools/bench.py`) —
 
 **Upload `bots/time_optimal_v3.py`**: it is the fastest of the bots here in every solo test, dry, wet and in qualifying.
 
-### `bots/time_optimal_v3.py` — minimum-time line, exact-model tracking, simulated traffic decisions (Dec 29 2026)
+### `bots/time_optimal_v3.py` — minimum-time line, exact-model tracking, simulated traffic decisions (Dec 30 2026)
 
 - **Line and car**: when it loads (it stops itself after 2.3 s; the game restarts a bot that is silent for 3 s) it finds a rough line that minimises lap time under a model of the game's own physics, using the kerbs, picks the fastest legal setup for that track, then refines the line for that car. It keeps improving the line during the race for the real wind, road grip, tyres and wetness.
 - **Driving**: predicts the car one control tick ahead with the game's equations and follows the line at 98.5 % of the grip that is really there. Slowest corner on technical/12: 87 → 123 km/h; on Classic: 134 → 168 km/h.
 - **Battery, tyres, stops**: spends battery where a joule saves most time; plans all remaining stops together from the most worn wheel, and follows the forecast when rain is about.
 - **Traffic**: learns where each rival drives and how fast, and simulates a few dozen paths 3.6 s ahead among them: racing lines made for one side of the road, lanes, smooth ways round a car, and ways back to the line. It leaves its line only when a car on it really costs time, and takes the inside on the way to the first corner. A touch is priced closer to what it really costs, and behind a slower car it follows at the distance its brakes allow, plus half a second to react. Recovers from knocks, spins and being pinned to a wall.
 - **Qualifying**: stops for softs, one lap to charge the battery, one flat-out lap, repeat. The first timed lap comes about 3.5 minutes in.
+
+**Race-day fixes (Dec 30 2026).** On the site one bot process runs a whole race day: qualifying, where only each team's first car drives, then a wait on the grid of unknown length, then the race, with one pit box for the team's two cars. Run that way here (the game's own race director, 22 cars, the live tyre model), the version before lost its first car at the lights in 10 of 24 race days. The game lifts that car from where qualifying ended onto the grid; the bot went on looking for its line where the car had been, decided it was facing the wrong way and turned round. Both cars also reversed for two thirds of the wait on the grid, which cost up to 1.5 s at the lights. 18 race days of 30 laps, fixed and unfixed teams in the same races among other people's bots (seeds 2720-2737):
+
+| Our cars | Bad starts | First lap against the field's median | Mean finishing place |
+|---|---|---|---|
+| As before, first car | 10 of 24 | +116 s | 11.7 |
+| As before, second car | 2 of 24 | +5.7 s | 7.8 |
+| Fixed, both cars | 1 of 132 | +1.3 to +2.8 s | 5.6 to 7.5 |
+
+Each of the two fixes is worth 1.7-2.0 % +- 0.7 of race time. Damage is now repaired at every stop (6 s per unit of damage, against about 9 s a lap for carrying it). Five full race days after that (900 s of qualifying, 50 laps, seeds 2780-2784): no errors, every one of our ten cars finished, four wins of five. Alone the bot drives exactly as before.
 
 **Second overtaking update against the version before it (Dec 29 2026, game version `50a1b3f`).** 22 cars, 5 laps unless noted, standing start, grid places swapped between races, 26 tracks never used before. Race time including penalties:
 

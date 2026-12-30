@@ -457,12 +457,12 @@ from the back of the grid and nothing from the front. This is the largest piece 
 
 **How big the gain is, and how not to fool yourself.** On tracks used for tuning the new version looked 1 % quicker per car; on 22 unused ones it was 0.2 %, which is within the
 margin of error. Single runs of 11 races swung by two or three wins, and two "improvements" from two runs each vanished on the next set of tracks. Compare old and new on the same
-unused tracks, at least twice, on time per car including penalties. Seeds 11-45, 71-101, 300-304, 400-402, 500-502, 600-602, 701-711, 713-764, 121-127, 131-134, 141-147, 151-158 and 161-166 have now been looked at; use new ones for the next verdict.
+unused tracks, at least twice, on time per car including penalties. Seeds 11-45, 71-101, 300-304, 400-402, 500-502, 600-602, 701-711, 713-770, 1000-1059, 121-127, 131-134, 141-147, 151-158 and 161-166 have now been looked at; use new ones for the next verdict.
 Best test so far: both versions in the *same* races, three teams each in a 22-car field, places swapped (`tools/grid.py`, name a bot once per team). Error over 6 tracks: 4 laps 1.2 %, 12 laps 0.3-0.6 %, 50 laps 0.3 %.
 Classic is the same track whatever its seed.
 
 **Known limits**
-- Clean places are mostly lost while held up off the line behind one car, as a third comes by 5-9 m/s faster. The fifth pass has only been raced over 5 laps, and about two thirds of its gain among other bots is made on the first.
+- Clean places are mostly lost while held up off the line behind one car, as a third comes by 5-9 m/s faster. About two thirds of the fifth pass's gain among other bots over 5 laps is made on the first; over 50 laps it is worth 0.92 % +- 0.30 (seeds 765-770), almost nothing on the power track.
 - In a full field it still loses about 5 % against an empty road: off its line and on the way back to it, about 25 s a race in penalties and off the road, and knocks. Once knocked,
   most of what is lost is at the limit of the physics, so avoiding knocks is what is left. Rollouts still promise 5-7 m more for a change of plan than it brings, compared with staying put.
 - In a full field loganoe's bot is usually ahead for the first few laps: it brakes later into the first corners and takes the penalties.

@@ -16,14 +16,15 @@ This repo contains the bot source and a benchmark harness (`tools/bench.py`) —
 - **Traffic**: learns where each rival drives and how fast, and simulates a few dozen paths 3.6 s ahead among them: racing lines made for one side of the road, lanes, smooth ways round a car, and ways back to the line. It leaves its line only when a car on it really costs time, and takes the inside on the way to the first corner. A touch is priced closer to what it really costs, and behind a slower car it follows at the distance its brakes allow, plus half a second to react. Recovers from knocks, spins and being pinned to a wall.
 - **Qualifying**: stops for softs, one lap to charge the battery, one flat-out lap, repeat. The first timed lap comes about 3.5 minutes in.
 
-**Second overtaking update against the version before it (Dec 29 2026, game version `50a1b3f`).** 22 cars, 5 laps, standing start, grid places swapped between races, 20 tracks never used before. Race time including penalties:
+**Second overtaking update against the version before it (Dec 29 2026, game version `50a1b3f`).** 22 cars, 5 laps unless noted, standing start, grid places swapped between races, 26 tracks never used before. Race time including penalties:
 
 | Races | Faster by | Faster on | Knocks per car | Track-limit hits per car |
 |---|---|---|---|---|
 | Both versions in the same race, three teams each (seeds 740-751, 24 races) | **1.07 % +- 0.34** | 9 of 12 | 1.64 -> 1.23 | 0.70 -> 0.52 |
 | One version at a time among other people's bots (seeds 752-759, 16 races each) | **2.00 % +- 0.27** | 8 of 8 | 2.64 -> 1.28 | 1.05 -> 0.53 |
+| 50 laps, both versions in the same race, three teams each (seeds 765-770, 12 races) | **0.92 % +- 0.30** | 6 of 6 | 8.54 -> 5.89 | 4.29 -> 2.58 |
 
-About two thirds of the second result is made on the first lap, so expect less over a long race; 50 laps have not been run yet. Alone it is as fast as before: qualifying +0.03 % +- 0.05, dry laps +0.06 % +- 0.06, rain +0.06 % +- 0.12, over 6 tracks (two runs each).
+About two thirds of the second result is made on the first lap, so expect less over a long race. Over 50 laps, by track: street 2.3 %, technical 0.9 % and 0.7 %, mixed 0.8 %, flowing 0.7 %, power 0.1 %. Alone it is as fast as before: qualifying +0.03 % +- 0.05, dry laps +0.06 % +- 0.06, rain +0.06 % +- 0.12, over 6 tracks (two runs each).
 
 **First overtaking update against the version before that (Dec 29 2026, game version `50a1b3f`).** Full 22-car field, 10 laps, standing start, three teams of each version in the same races, grid places swapped between races, 24 tracks never used before (seeds 713-736). Race time including penalties:
 

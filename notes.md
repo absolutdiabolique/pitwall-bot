@@ -420,6 +420,21 @@ full field, faster in 18 of 18 races, 2.5 % or more in 6 of them (README). Twist
 *Tried in the fourth pass, no gain*: hanging back before a bend for a better exit (182 decisions raced both ways: 26 m worse, and worse in 72 %), a longer horizon, DRS and slipstream in the rollouts, easing off beside a car, letting a
 faster car through, spending battery to pass (-10 m +- 6, and +1 m +- 6).
 
+**Fifth pass, Dec 29: overtaking again.** Full 22-car races only, 5 laps, 40 per round, because the duels had misled. Result on unused tracks: 1.07 % +- 0.34 in the same races as the version before (seeds 740-751, better on 9 of 12) and
+2.00 % +- 0.27 among other people's bots (752-759, 8 of 8). Knocks 1.64 -> 1.23 and 2.64 -> 1.28 per car. What did it, in the order it was added (each measured on used tracks, against the step before):
+- *Racing lines for one side of the road* (`side_steps()`, `SIDES`), and the exact bend of every path instead of a second difference: +1.09 % +- 0.45. A lane at a fixed distance from the line is a poor line of its own.
+- *The inside on the way to the first corner* (`START`): +0.69 % +- 0.45. Worth more to us than twice as much (`START` = 60 or 150) or the same for every bend: those gained places but no time.
+- *Better prediction of cars moving sideways* (`SWT` .. `SWC`, fitted to 22-car races: offset, sideways speed and sideways acceleration decay over about 3 s): about +0.6 %, knocks 1.8 -> 1.15 per car.
+- *A bug: paths started at the nearest 4 m node, not at the car.* Every new path jumped sideways by up to 1.7 m, more than 0.2 m about once in 5 s per car, and a way round a car began at the wrong angle. Everything is now worked out from
+  the car's exact place (`between()`). Jumps over 0.2 m went from 308 to 11 in the same two races. +0.36 % +- 0.36.
+- *The path we are already on is charged for leaving the road too* (`EDGE_W` ..). It was exempt from the check the others get. Fewer track-limit hits, no change in time.
+- *Stay on the line while the car ahead is still far* (`FAR`): off the line in a bend with a car 15-40 m ahead cost 0.2 s more per 4 s and led to hardly more passes. +0.2 to +0.5 %.
+
+*Tried in the fifth pass, no gain*: smaller margins to other cars (twice), better prediction on its own, wider side lines, two sets of lanes.
+
+*Why loganoe's bot gains 10 places on lap 1 from the back*: it is 5 m inside on the way to the first bend, brakes 0.7-1 s later and is 35 km/h faster 100 m into it. It pays with three times the track-limit hits, so the net gain is about 4 s
+from the back of the grid and nothing from the front. This is the largest piece still open in short races.
+
 **Rain stops, Dec 29.** Started from full wets being fitted where intermediates are right (street/93, 10 laps, `BENCH_RAIN=120,400,0.9`: 740 s against 700 s), seen only on a busy computer.
 - *Load was the trigger, not the cause.* `tyre_plan()` had the two within 0.1-0.3 s a lap of each other for the whole wet phase; on the road wets were 4-8 s a lap slower. A car that reached the pit entry a second late went
   round again, and the tie tipped over. It also happened in 1 of 9 runs with only each other for company, and not at all on the slow cores, seven times slower (0 of 4).
@@ -442,15 +457,15 @@ faster car through, spending battery to pass (-10 m +- 6, and +1 m +- 6).
 
 **How big the gain is, and how not to fool yourself.** On tracks used for tuning the new version looked 1 % quicker per car; on 22 unused ones it was 0.2 %, which is within the
 margin of error. Single runs of 11 races swung by two or three wins, and two "improvements" from two runs each vanished on the next set of tracks. Compare old and new on the same
-unused tracks, at least twice, on time per car including penalties. Seeds 11-45, 71-101, 300-304, 400-402, 500-502, 600-602, 701-711, 713-736, 121-127, 131-134, 141-147, 151-158 and 161-166 have now been looked at; use new ones for the next verdict.
+unused tracks, at least twice, on time per car including penalties. Seeds 11-45, 71-101, 300-304, 400-402, 500-502, 600-602, 701-711, 713-764, 121-127, 131-134, 141-147, 151-158 and 161-166 have now been looked at; use new ones for the next verdict.
 Best test so far: both versions in the *same* races, three teams each in a 22-car field, places swapped (`tools/grid.py`, name a bot once per team). Error over 6 tracks: 4 laps 1.2 %, 12 laps 0.3-0.6 %, 50 laps 0.3 %.
 Classic is the same track whatever its seed.
 
 **Known limits**
-- It passes only slightly more often than before (57 % of duels, was 54 %, +2.4 +- 1.5). Cars that move over on us while alongside are now the most common knock.
+- Clean places are mostly lost while held up off the line behind one car, as a third comes by 5-9 m/s faster. The fifth pass has only been raced over 5 laps, and about two thirds of its gain among other bots is made on the first.
 - In a full field it still loses about 5 % against an empty road: off its line and on the way back to it, about 25 s a race in penalties and off the road, and knocks. Once knocked,
   most of what is lost is at the limit of the physics, so avoiding knocks is what is left. Rollouts still promise 5-7 m more for a change of plan than it brings, compared with staying put.
-- In a full field loganoe's bot is usually ahead for the first few laps: it barges through and takes the penalties.
+- In a full field loganoe's bot is usually ahead for the first few laps: it brakes later into the first corners and takes the penalties.
 - Rain tyres last only about 3 laps on tight tracks, so long wet races are mostly pit strategy. Plans that take the same time still change from run to run: on street/93 one stop on lap 5 or two on laps 3 and 6, both 700 s and
   both on intermediates.
 - The rain plan trusts the forecast as it is; it does not allow for it being vague 10-20 minutes ahead. Sessions without a known length are planned as if 30 laps were left.

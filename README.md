@@ -13,10 +13,19 @@ This repo contains the bot source and a benchmark harness (`tools/bench.py`) —
 - **Line and car**: when it loads (it stops itself after 2.3 s; the game restarts a bot that is silent for 3 s) it finds a rough line that minimises lap time under a model of the game's own physics, using the kerbs, picks the fastest legal setup for that track, then refines the line for that car. It keeps improving the line during the race for the real wind, road grip, tyres and wetness.
 - **Driving**: predicts the car one control tick ahead with the game's equations and follows the line at 98.5 % of the grip that is really there. Slowest corner on technical/12: 87 → 123 km/h; on Classic: 134 → 168 km/h.
 - **Battery, tyres, stops**: spends battery where a joule saves most time; plans all remaining stops together from the most worn wheel, and follows the forecast when rain is about.
-- **Traffic**: learns where each rival drives and how fast, and simulates a few dozen paths 3.6 s ahead among them: lanes, smooth ways round a car, and ways back to the line. It leaves its line only when a car on it really costs time. A touch is priced closer to what it really costs, and behind a slower car it follows at the distance its brakes allow, plus half a second to react. Recovers from knocks, spins and being pinned to a wall.
+- **Traffic**: learns where each rival drives and how fast, and simulates a few dozen paths 3.6 s ahead among them: racing lines made for one side of the road, lanes, smooth ways round a car, and ways back to the line. It leaves its line only when a car on it really costs time, and takes the inside on the way to the first corner. A touch is priced closer to what it really costs, and behind a slower car it follows at the distance its brakes allow, plus half a second to react. Recovers from knocks, spins and being pinned to a wall.
 - **Qualifying**: stops for softs, one lap to charge the battery, one flat-out lap, repeat. The first timed lap comes about 3.5 minutes in.
 
-**Overtaking update against the version before it (Dec 29 2026, game version `50a1b3f`).** Full 22-car field, 10 laps, standing start, three teams of each version in the same races, grid places swapped between races, 24 tracks never used before (seeds 713-736). Race time including penalties:
+**Second overtaking update against the version before it (Dec 29 2026, game version `50a1b3f`).** 22 cars, 5 laps, standing start, grid places swapped between races, 20 tracks never used before. Race time including penalties:
+
+| Races | Faster by | Faster on | Knocks per car | Track-limit hits per car |
+|---|---|---|---|---|
+| Both versions in the same race, three teams each (seeds 740-751, 24 races) | **1.07 % +- 0.34** | 9 of 12 | 1.64 -> 1.23 | 0.70 -> 0.52 |
+| One version at a time among other people's bots (seeds 752-759, 16 races each) | **2.00 % +- 0.27** | 8 of 8 | 2.64 -> 1.28 | 1.05 -> 0.53 |
+
+About two thirds of the second result is made on the first lap, so expect less over a long race; 50 laps have not been run yet. Alone it is as fast as before: qualifying +0.03 % +- 0.05, dry laps +0.06 % +- 0.06, rain +0.06 % +- 0.12, over 6 tracks (two runs each).
+
+**First overtaking update against the version before that (Dec 29 2026, game version `50a1b3f`).** Full 22-car field, 10 laps, standing start, three teams of each version in the same races, grid places swapped between races, 24 tracks never used before (seeds 713-736). Race time including penalties:
 
 | Tracks | Faster by | Faster on |
 |---|---|---|
@@ -66,7 +75,7 @@ Alone there is little left: the lap is within 0.5-1.6 % of the best the game's p
 
 The version before that one, on the same 20-lap races, won 15 of 22. Its time per car was only 0.2 % slower (margin of error 0.4 %), and on another set of 11 unused tracks an almost final build won 20 of 22 against its 21, so over 20 laps the gain is small. Over 50 laps it is clearer: 0.6 % quicker alone, and flowing/24 is won for the first time.
 
-Known limits: in a full field it is still about 5 % slower than alone, mostly from being off its line around slower cars and from knocks. loganoe's bot is usually ahead of it for the first few laps of a full-field race. Races vary a lot from run to run. Nothing here has been run on the live site. Design notes and lessons: `notes.md` §7.
+Known limits: in a full field it is still about 5 % slower than alone, mostly from being off its line around slower cars and from knocks. loganoe's bot is usually ahead of it for the first few laps of a full-field race: it brakes later into the first corners and takes the penalties. Races vary a lot from run to run. Nothing here has been run on the live site. Design notes and lessons: `notes.md` §7.
 
 ### `bots/optimal_line_v3.py` — hand-tuned, precomputed racing line
 

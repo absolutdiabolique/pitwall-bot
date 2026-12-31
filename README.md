@@ -12,9 +12,30 @@ This repo contains the bot source and a benchmark harness (`tools/bench.py`) —
 
 - **Line and car**: when it loads (it stops itself after 2.3 s; the game restarts a bot that is silent for 3 s) it finds a rough line that minimises lap time under a model of the game's own physics, using the kerbs, picks the fastest legal setup for that track, then refines the line for that car. It keeps improving the line during the race for the real wind, road grip, tyres and wetness.
 - **Driving**: predicts the car one control tick ahead with the game's equations and follows the line at 98.5 % of the grip that is really there. Slowest corner on technical/12: 87 → 123 km/h; on Classic: 134 → 168 km/h.
-- **Battery, tyres, stops**: spends battery where a joule saves most time; plans all remaining stops together from the most worn wheel, and follows the forecast when rain is about.
+- **Battery, tyres, stops**: spends battery where a joule saves most time; plans all remaining stops together from the most worn wheel, and follows the forecast when rain is about. In the 24-hour race it takes fuel for one stint at a time.
+- **Safety net**: if the driving code fails, a simple careful stand-in drives the car, and what was learnt survives a restart in mid-race.
 - **Traffic**: learns where each rival drives and how fast, and simulates a few dozen paths 3.6 s ahead among them: racing lines made for one side of the road, lanes, smooth ways round a car, and ways back to the line. It leaves its line only when a car on it really costs time, and takes the inside on the way to the first corner. A touch is priced closer to what it really costs, and behind a slower car it follows at the distance its brakes allow, plus half a second to react. Recovers from knocks, spins and being pinned to a wall.
 - **Qualifying**: the session starts on mediums, so one flat-out lap, in for softs, then runs of an out lap, one flat-out lap and an in lap. The out lap sets the tyres up for the lap that counts: gentle where a flat-out lap overheats them on that track that day, hard where it leaves them cold. A lap that is 0.7 s down on our best is given up for new tyres.
+
+**24-hour race update (Dec 31 2026, game version `48b58c6`).** The 24 Hours of Pitwalls (midnight to midnight Pacific on Jan 1 2027, 20x points, no qualifying) adds fuel: a 110 kg tank, 0.34 kg per km, 8 kg/s at a stop, and a dry tank costs 30 s and a tow. A new upload takes each car over at its next pit stop, so the bot can still be changed during the race. What is new in the bot:
+
+- *Fuel for one stint.* Fuel only slows the car where the engine is the limit, and a stop lasts as long as the fuel takes to pour, so the least fuel that lasts the stint is the fastest. The bot asks for the laps planned for the next stint plus 1.2 laps (`fuel_load`), and the stint plans, dry and wet, never go past the fuel on board.
+- *Two cars, one box.* When both cars of a team would reach the box within 9 s of each other, the second one stops a lap early, once; from then on they are a lap apart.
+- *A stand-in driver.* An error anywhere in `drive()` no longer leaves the car to the game's brake. For a single tick the last controls are repeated; after that a simple, careful driver takes the car round, stops for tyres and fuel, and hands back as soon as the fault is gone.
+- *Restarts.* What was learnt about tyre wear is kept in `state["mem"]`, and a process that starts in mid-race (server restart, new upload) no longer takes the wear already on the tyres for its own doing.
+- *Water ahead.* The speed plan takes the grip of each piece of road from the water lying there, by cell and lane, not from the water under the car.
+
+| Rehearsal with the game's own race director, fuel on | Result |
+|---|---|
+| Full 24 hours, two cars, mixed track, rain in 35 % of the laps | 1,424 laps each, 199 and 197 stops, no penalty, never out of fuel, 3-5 kg left at the flag, memory flat at 86-89 MB, 0.5-0.7 ms a tick |
+| Full 24 hours, two cars, technical track, rain in 83 % of the laps | 1,367 and 1,365 laps, 288 and 289 stops, no penalty, never out of fuel |
+| One hour, 12 cars: 6 new against 6 of the version before | every new car ahead of every old one, 62-63 laps against 61, median lap 54.5 s against 55.3 s (1.5 %) |
+| Bot restarted twice in mid-race | stints of 10-11 laps straight through both restarts (before the fix: 2-lap stints and an extra stop) |
+| An error thrown every 400 ticks through a whole rehearsal | no penalty, no laps lost |
+| The stand-in driver alone from 200 s on | no crash, 0-1 track-limit warnings in 30 laps, laps of about 80 s dry and 105 s wet against 55 s |
+| Start with 6 kg of fuel | stops in time, no tow |
+
+Wet stints are as long as the tyres allow: on intermediates the most worn wheel reaches 75 % wear, where grip falls away, after 3 laps on the technical track and 4 on the mixed one, and the plan runs right up to it. Two-tyre stops, brake balance, gentler driving and full wets in their place were checked and do not pay.
 
 **Following and passing update (Dec 31 2026).** Three faults in how the bot pictured the car ahead, found in traces of single passes:
 

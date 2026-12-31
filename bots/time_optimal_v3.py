@@ -14,6 +14,10 @@ How it works, in the order things happen:
   strategy  tyre_plan() / want_pit() choose compound and stops from wear and the rain forecast; ers_plan() / lap_energy()
             spend the battery where a joule saves most time; quali_step() runs out-lap, one flat-out lap, in-lap: the out
             lap cools or warms the tyres for the lap, depending on what a flat-out lap does to them on that track that day.
+            In the 24-hour race fuel_plan() takes fuel for one stint at a time and the stint plans know the fuel on board.
+  safety    drive() runs pilot(); if that fails, the last controls are repeated for one tick and then rescue(), a simple
+            careful driver, takes the car round. What is learnt about tyre wear is kept in state["mem"] for a process
+            that starts in mid-race.
 
 Needs numpy. Measured results and the reasoning behind the constants: README.md and notes.md section 7.
 """
@@ -117,6 +121,19 @@ SIDES = ((1.3, 7.6), (-7.6, -1.3), (3.6, 7.6), (-7.6, -3.6))      # parts of the
 POLISH = 12           # restarts of the line search while parked before the start
 ITERS_TICK = 5        # line-optimiser iterations per control tick (about 1 ms each)
 STINTS = 1             # plan all remaining stints together instead of pitting at a fixed wear
+MEMO = 1               # 1: what is learnt about tyre wear goes into state["mem"], for a process that starts in mid-race
+WET_AHEAD = 1          # 1: grip ahead from the water on each cell and lane of the road, not from the water under the car now
+RESCUE = 1             # 1: an error in drive() gets the car a careful stand-in for that tick instead of the game's brake
+FAULT = 0              # tests only: drive() fails on every FAULT-th tick (negative: on every tick after the -FAULT-th)
+FAILS = [0, ""]        # errors caught since the bot loaded, and the last one
+ENDURO = 1             # 1: the 24-hour race is driven with fuel for one stint at a time and its stops are planned with the fuel on board
+FUEL_SPARE = 1.2       # laps of fuel taken on beyond the laps planned for the stint
+FUEL_MIN = 0.1         # laps of fuel that must be left at the pit entry
+FUEL_LAPS = 14         # laps of fuel to take when no stint has been planned yet
+FUEL_T = 0.19          # share of the lap time that grows with the car's mass (measured: 1.1 s a lap for 90 kg at 805 kg)
+LONG = 60              # laps: a longer race is planned as if this many were left
+BOX_EARLY = 1          # 1: when both cars of the team plan to stop next lap, the one with the higher number stops now
+BOX_WIN = 9.0          # s between the two reaching the box, below which the second would have to wait
 OFF = 3.0              # m, what being off the planned line at the end of a rollout is worth
 FAR = 2.0              # times that is added while the nearest car ahead is still 24 m away or more (none of it at 12 m)
 MIDLIFE = 0.94          # the race line is made for tyres with this share of their fresh grip
@@ -715,7 +732,7 @@ def setup(ctx):
     car for one fast lap. The two cars are separate copies of this script and only know their id here: the first car is
     asked first and (as the game hands out ids) has the odd one. If either is not so, both get the race car."""
     cid = ctx.get("car_id") if isinstance(ctx, dict) else None
-    if QSET and isinstance(cid, int):
+    if QSET and isinstance(cid, int) and not (ENDURO and ctx.get("endurance")):       # the 24-hour race has no qualifying
         seen = np.__dict__.setdefault("_pw_first_car", {})      # the one thing both copies can see
         if seen.setdefault((ctx.get("race_id"), globals().get("__file__")), cid) == cid and cid % 2 == 1:
             return dict(QSET)
@@ -763,7 +780,7 @@ def predict(me, wind, kd, cd, m):
         ext *= 0.9794
         a = 0.0
         if thr > 0:
-            a = min(thr * min(pw / m / max(abs(vl), 1.0), P["max_drive_accel"]), P["traction_limit"] * g)
+            a = min(thr * min(pw / (m + CAR.get("fuelkg", 0.0)) / max(abs(vl), 1.0), P["max_drive_accel"]), P["traction_limit"] * g)
         elif thr < 0 and vl > 0.05:
             a = 6.0 * thr
         if brk > 0 and vl > 0.05:
@@ -1302,24 +1319,27 @@ def stint(c, w, r, n):
     return out
 
 
-def plan_stints(wear, r, n, dl=0.0, fix=0.0):
+def plan_stints(wear, r, n, dl=0.0, fix=0.0, fw=0.0, kmax=None):
     """n laps to go after this one, worst wheel at `wear` by then: (stop at the end of this lap?, compound to fit).
-    dl: s a lap lost to damage until the next stop, fix: s the repair takes there."""
+    dl: s a lap lost to damage until the next stop, fix: s the repair takes there. 24-hour race: fw, s a lap that one lap's
+    fuel on board costs (a stint of k laps starts with k + FUEL_SPARE laps of it), kmax, laps the fuel on board still allows."""
     fresh = {c: stint(c, 0.0, r, n) for c in ("soft", "medium", "hard")}
-    B, first = [0.0], ["hard"]
+    B, first, leng = [0.0], ["hard"], [0]
     for m in range(1, n + 1):
-        best = (1e9, "hard")
+        best = (1e9, "hard", m)
         for c, S in fresh.items():
             if m < len(S):
-                best = min(best, (S[m], c))
+                best = min(best, (S[m] + fw * (0.5 * m * m + FUEL_SPARE * m), c, m))
             for k in range(1, min(m, len(S))):
-                best = min(best, (S[k] + PIT_LOSS + B[m - k], c))
+                best = min(best, (S[k] + fw * (0.5 * k * k + FUEL_SPARE * k) + PIT_LOSS + B[m - k], c, k))
         B.append(best[0])
         first.append(best[1])
+        leng.append(best[2])
     S = stint(CAR["on"], wear, r, n)
-    cost = [S[k] + dl * k + (PIT_LOSS + fix + B[n - k] if k < n else 0.0) for k in range(len(S))]
+    cost = [S[k] + dl * k + (PIT_LOSS + fix + B[n - k] if k < n else 0.0) for k in range(len(S) if kmax is None else max(1, min(len(S), kmax + 1)))]
     k = min(range(len(cost)), key=cost.__getitem__)
     CAR["stints"] = (k, first[max(0, n - k)], B[n])
+    CAR["next_len"] = leng[n - k] if k < n else 0
     return k == 0 and n > 0, first[max(0, n - k)] if k < n else first[n]
 
 
@@ -1346,7 +1366,7 @@ def learn_pace(me, wn, top, temp):
         q[5] += 1
 
 
-def plan_rain(me, state, wear, r, n):
+def plan_rain(me, state, wear, r, n, kmax=None):
     """The same with rain about: n laps to go after this one, worst wheel at `wear` by then. Every stop lap and compound is
     compared by the total time to the flag, with the wetness each lap will have. r: worst wheel's wear per medium lap."""
     gx, cur, s = LINE["gx"], me["tyre"], me["s"] / TRACK["length"]
@@ -1379,16 +1399,19 @@ def plan_rain(me, state, wear, r, n):
     S = [run(c, np.zeros(n)) for c in names]
     K = max(len(q) for q in S)
     S = np.array([np.vstack([q, np.full((K - len(q), n), 1e9)]) for q in S])[:, 1:]      # compound, laps - 1, first lap
-    B, first = np.zeros(n + K), [cur] * (n + 1)              # best time from each lap to the flag, on the tyres to fit there
+    B, first, leng = np.zeros(n + K), [cur] * (n + 1), [0] * (n + 1)      # best time from each lap to the flag, on the tyres to fit there
     for i in range(n - 1, -1, -1):
         q = S[:, :, i] + B[i + 1:i + K]
         a = int(q.argmin())
-        first[i] = names[a // (K - 1)]
+        first[i], leng[i] = names[a // (K - 1)], a % (K - 1) + 1
         B[i] = q.flat[a] + PIT_LOSS
     own = run(cur, np.array([wear]))[:, 0]
+    if kmax is not None:                                     # 24-hour race: the laps the fuel on board allows
+        own = own[:max(1, kmax + 1)]
     cost = own + B[:len(own)] + DMG_LAP * T * me["damage"] * np.arange(len(own))      # damage is carried until the stop
     k = int(cost.argmin())
     CAR["stints"] = (k, first[k], float(cost[k]))
+    CAR["next_len"] = leng[k]
     return k == 0, first[k]
 
 
@@ -1401,18 +1424,36 @@ def want_pit(me, state, weather, laps_left):
     """Box at the end of this lap? Yes if another lap after it would take the tyres over the edge."""
     wear, s, wn = me["tyre_wear"], me["s"] / TRACK["length"], weather.get("wetness", 0.0)
     top, temp = max((q["wear"], q["temp"]) for q in me["wheels"].values()) if me.get("wheels") else (1.2 * wear, temp_at(wear, wn))
-    t = CAR.get("tyre")                                     # [wear at the last look, laps driven on this set, place, the same laps in medium laps]
-    if t is None or wear < t[0] - 0.02:
-        t = CAR["tyre"] = [wear, 0.0, s, 0.0]
+    mem, race = state.get("mem"), (state.get("session") or {}).get("race_id")
+    if MEMO and isinstance(mem, dict) and "tyre" not in CAR:                     # a new process: what the last one knew of this race
+        old = mem.get("wear")
+        if isinstance(old, dict) and old.get("race") == race:
+            for q in ("wearlap", "wearmax", "wearwet", "heat"):
+                if isinstance(old.get(q), float) and 0.005 < old[q] < 300.0:
+                    CAR.setdefault(q, old[q])
+    t = CAR.get("tyre")                                     # [wear at the last look, laps driven on this set, place, the same laps in medium laps,
+    if t is None or wear < t[0] - 0.02:                     #  mean and worst wear the set had when we first saw it]
+        t = CAR["tyre"] = [wear, 0.0, s, 0.0, wear if MEMO and wear > 0.03 else 0.0, top if MEMO and wear > 0.03 else 0.0]
     ds = (s - t[2] + 0.5) % 1.0 - 0.5
     t[1] += ds
     t[3] += ds * wear_x(me["tyre"], wn, temp)
     t[0], t[2] = wear, s
     if t[1] > 0.6:                                          # warmed up
-        CAR["wearlap"] = wear / t[3]
+        CAR["wearlap"] = (wear - t[4]) / t[3]
+        if MEMO and isinstance(mem, dict) and CAR["tick"] % 100 == 0:
+            mem["wear"] = dict({q: float(CAR[q]) for q in ("wearlap", "wearmax", "wearwet", "heat") if q in CAR}, race=race)
         CAR["heat"] = CAR.get("heat", 62.0) + 0.002 * ((temp - 30.0) / ((1 + 0.4 * top) * (1 - 0.25 * wn)) - CAR.get("heat", 62.0))
     learn_pace(me, wn, top, temp)
     rate = 1.04 * CAR.get("wearlap", 0.12) * wear_x(me["tyre"], wn, temp_at(top, wn))
+    fl, kmax = CAR.get("fuel_laps"), None                    # 24-hour race: laps of fuel on board
+    CAR["thirsty"] = False
+    if fl is not None:
+        kmax = max(0, int(fl - (1.0 - s) - FUEL_MIN))        # whole laps it allows after this one
+        if kmax == 0 and (laps_left is None or laps_left - s + 0.2 > fl):
+            CAR["thirsty"] = True                            # not enough to come round again
+            if "dp_key" not in CAR:
+                CAR["tyres"] = (CAR["tyres"][0], False)
+            return True
     if me["damage"] > 0.45:
         return laps_left is None or laps_left > 1
     if STINTS and laps_left is not None and me["tyre"] in ("soft", "medium", "hard") and me.get("wheels") and dry_ahead(weather):
@@ -1420,21 +1461,21 @@ def want_pit(me, state, weather, laps_left):
         if CAR.get("dp_key") != key:
             CAR["dp_key"], CAR["on"] = key, me["tyre"]
             if t[1] > 0.6:
-                CAR["wearmax"] = top / t[1] / (1 + 0.175 * top) / WEAR_X[me["tyre"]]
+                CAR["wearmax"] = (top - t[5]) / t[1] / (1 + 0.175 * (top + t[5])) / WEAR_X[me["tyre"]]
             r = CAR.get("wearmax", 0.1)
             CAR["dp"] = plan_stints(top + r * WEAR_X[me["tyre"]] * (1 + 0.35 * top) * (1 - s), r, max(0, laps_left - 1),
-                                    DMG_LAP * LINE["T"] * me["damage"], 6.0 * me["damage"])
+                                    DMG_LAP * LINE["T"] * me["damage"], 6.0 * me["damage"], CAR.get("fw", 0.0), kmax)
         CAR["tyres"] = (CAR["dp"][1], False)
         return CAR["dp"][0]
     if STINTS and me.get("wheels") and (laps_left is not None or not dry_ahead(weather)):      # the same with rain about
         key, n = (me["laps"], int(4 * s), "rain", int(40 * me["damage"])), (31 if laps_left is None else laps_left) - 1
         if CAR.get("dp_key") != key:
             if t[1] > 0.6:
-                CAR["wearwet"] = top / t[3] / (1 + 0.175 * top)
+                CAR["wearwet"] = (top - t[5]) / t[3] / (1 + 0.175 * (top + t[5]))
             r = CAR.get("wearwet", 0.115)
             CAR["dp_key"], CAR["dp"] = key, (False, me["tyre"])
             if n > 0:
-                CAR["dp"] = plan_rain(me, state, top + r * wear_x(me["tyre"], wn, temp_at(top, wn)) * (1 + 0.35 * top) * (1 - s), r, n)
+                CAR["dp"] = plan_rain(me, state, top + r * wear_x(me["tyre"], wn, temp_at(top, wn)) * (1 + 0.35 * top) * (1 - s), r, n, kmax)
         CAR["tyres"] = (CAR["dp"][1], False)
         return CAR["dp"][0]
     CAR.pop("dp_key", None)
@@ -1483,6 +1524,48 @@ def box_turn(me, state, pit, urgent):
                 pit = False
     box[mine] = [race, now, bool(pit), at, stay]
     return pit
+
+
+def box_early(me, state, ses):
+    """Two cars on the same plan reach the team's one box together, stop after stop, and the second stands there for as
+    long as the first is served. Each tells the other through state["team"] when it plans to stop; if both mean to stop
+    next lap and would arrive within BOX_WIN s, the one with the higher number comes in now: a lap less on the tyres once,
+    and from then on they are a lap apart."""
+    team = state.get("team")
+    if not isinstance(team, dict):
+        return False
+    plan = team.get("plan")
+    if not isinstance(plan, dict):
+        plan = team["plan"] = {}
+    now, race, mine = ses.get("t", 0.0), ses.get("race_id"), str(me["id"])
+    st = CAR.get("stints")
+    k = st[0] if st and "dp_key" in CAR else None
+    lap = LINE["T"]
+    at = now + me.get("distance_to_pit_entry", 0.0) * lap / TRACK["length"]
+    plan[mine] = [race, now, None if k is None else at + k * lap, k]
+    if k != 1:
+        return False
+    for o, q in plan.items():
+        if (o != mine and isinstance(q, list) and len(q) == 4 and q[0] == race and 0.0 <= now - q[1] < 1.0 and q[3] == 1
+                and q[2] is not None and abs(q[2] - at - lap) < BOX_WIN and o.isdigit() and int(o) < me["id"]):
+            return True
+    return False
+
+
+def fuel_plan(me, fuel, laps_left, m):
+    """24-hour race. Fuel only slows the car where the engine is the limit, by its share of the mass, and a stop takes as long
+    as the fuel burnt since the last one takes to pour: so the least that lasts the stint is the fastest. -> kg wanted on
+    board after the next stop: the laps planned for that stint and FUEL_SPARE more, and never more than the race still needs."""
+    kg, left = fuel.get("kg", 0.0), fuel.get("laps_left", 0.0)
+    if kg > 0.5 and left > 0.05:
+        CAR["fuel_lap"] = kg / left                          # kg a lap, as the game counts it
+    per = CAR.get("fuel_lap", TRACK["length"] * 0.00034)
+    CAR["fuelkg"], CAR["fuel_laps"] = kg, left
+    CAR["fw"] = FUEL_T * LINE["T"] * per / m
+    n = CAR.get("next_len") or FUEL_LAPS
+    if laps_left is not None:
+        n = min(n, laps_left)
+    return round(max(2.0, min(fuel.get("capacity", 110.0), (n + FUEL_SPARE) * per)), 1)
 
 
 def watch(state):
@@ -2274,15 +2357,89 @@ def corner_u(ka, mu, dn, tw):
     return min(14400.0, v * v) if v > 0 else 14400.0
 
 
+def rescue(state):
+    """drive() failed. The game brakes a car whose bot raises, with no steering, and does so tick after tick if the fault
+    stays: one bad value could park the car for the rest of a race. Instead the path and traffic memory starts afresh (after
+    three failures in a row all of this car's memory, as in a new process). The first tick repeats the last controls; from
+    the second on the car follows the racing line, pulled in from the edges, at three quarters of its speed. The lane is driven for us (no manual_pit); stops for worn tyres and fuel are called."""
+    me = state["me"]
+    n = CAR.get("fail", 0) + 1
+    if n >= 3:
+        CAR.clear()
+    else:
+        for k in ("mv", "j", "dp_key", "at", "ways"):
+            CAR.pop(k, None)
+    CAR["fail"] = n
+    if me.get("in_pit") or me.get("status") != "track":
+        return {"throttle": 1.0, "brake": 0.0, "steer": 0.0}
+    if n == 1 and isinstance(CAR.get("last"), dict):             # one missed tick: what the car was doing is the best guess
+        return CAR["last"]
+    x, y, h, v = me["x"], me["y"], me["heading"], max(1.0, me["speed"])
+    N, U, NL = LINE["N"], LINE["U"], LINE["n"]
+    CX, CY, HD = CENTRE["px"], CENTRE["py"], CENTRE["hd"]
+    j = locate(x, y, None, LINE)[0]
+    look = max(8.0, 0.6 * v)
+    i = (j + int(look / 4.0) + 1) % N
+    off = 0.6 * NL[i]                                            # the racing line pulled in from the edges: pursuit cuts corners
+    ang = wrap(math.atan2(CY[i] + off * math.cos(HD[i]) - y, CX[i] - off * math.sin(HD[i]) - x) - h)
+    steer = math.atan(2.0 * math.sin(ang) / look * P["wheelbase"]) / P["max_steer"]
+    wet = (state.get("weather") or {}).get("wetness", 0.0)
+    g = max(0.35, min(1.0, me.get("tyre_grip_factor", 1.0)))     # worn, cold or wet tyres: slower still
+    vt = 1e9
+    for q in range(170):                                         # three quarters of the line's speed, braking gently for what comes
+        vt = min(vt, math.sqrt(g * (0.55 * U[(j + q) % N] + 36.0 * q)))
+    thr = max(0.0, min(0.8, (vt - v) / 4.0))
+    brk = max(0.0, min(0.45, (v - vt - 0.5) / 8.0))            # never hard: braking and turning share the tyres' grip
+    fuel = me.get("fuel") if isinstance(me.get("fuel"), dict) else {}
+    slick = me.get("tyre") in ("soft", "medium", "hard")
+    out = {"throttle": 0.0 if brk > 0.0 else thr, "brake": brk, "steer": max(-1.0, min(1.0, steer)), "drs": 0, "ers": 0.0,
+           "pit": bool(me.get("tyre_wear", 0.0) > 0.6 or me.get("damage", 0.0) > 0.4 or fuel.get("laps_left", 9.0) < 2.0
+                       or (wet > 0.35 if slick else wet < 0.08)),
+           "tyre": "wet" if wet > 0.62 else "inter" if wet > 0.2 else "hard" if fuel else "medium"}
+    if isinstance(CAR.get("fuel_to"), float):
+        out["fuel_load"] = CAR["fuel_to"]
+    return out
+
+
 def drive(state):
+    """pilot() does the driving; this is the net under it."""
+    if not RESCUE:
+        return pilot(state)
+    try:
+        out = pilot(state)
+        CAR["fail"], CAR["last"] = 0, out
+        return out
+    except Exception as err:
+        FAILS[0] += 1
+        FAILS[1] = "%s: %s" % (type(err).__name__, str(err)[:200])
+        try:
+            return rescue(state)
+        except Exception:
+            return {"throttle": 0.0, "brake": 0.2, "steer": 0.0}
+
+
+def pilot(state):
     refine(state)
     me = state["me"]
     ses = state.get("session") or {}
     weather = state.get("weather") or {}
     quali = ses.get("type") == "quali"
     laps_left = ses["laps_total"] - me["laps"] if ses.get("laps_total") else None
+    fuel = me.get("fuel") if ENDURO and ses.get("endurance") and ses.get("type") == "race" else None
+    fuel = fuel if isinstance(fuel, dict) and fuel.get("laps_left") is not None and fuel.get("kg") is not None else None
+    if ENDURO and laps_left is not None:
+        tl = ses.get("time_left")
+        if ses.get("endurance") and tl is not None:          # the clock ends it: the laps we can still do, not the leader's
+            laps_left = max(1, min(laps_left, int(tl / (0.96 * LINE["T0"])) + 2))
+        laps_left = min(laps_left, LONG)
+    CAR["fuelkg"], CAR["fuel_laps"], CAR["fw"] = 0.0, None, 0.0
+    fuel_to = CAR["fuel_to"] = fuel_plan(me, fuel, laps_left, effects(me.get("setup") or SETUP)[2]) if fuel else None
     wn = weather.get("wetness", 0.0)
     CAR["tick"] = CAR.get("tick", -1) + 1
+    if FAULT:
+        FAILS.append(None)                                       # ticks since the bot loaded: len(FAILS) - 2
+        if len(FAILS) % FAULT == 0 if FAULT > 0 else len(FAILS) > -FAULT:
+            raise ValueError("test fault")
     grid = GRID_FIX and ses.get("type") == "grid"                # held on the grid until the lights go out
     at, now = CAR.get("at"), ses.get("t", 0.0)
     CAR["at"] = (me["x"], me["y"], now)
@@ -2305,9 +2462,12 @@ def drive(state):
         out = drive_pit_lane(me)
         out.update(drs=0, ers=0.0, pit=False, tyre=tyre, release=q_release(me, ses) if quali else "auto", brake_bias=0.5, manual_pit=True,
                    service={"tyres": 4, "compound": tyre, "repair": me["damage"] > REPAIR_MIN})
+        if fuel_to is not None:
+            out["fuel_load"] = fuel_to
         return out
     lv = me.get("setup") or SETUP
     kd, cd, m = effects(lv)
+    md = m + CAR["fuelkg"]                                       # what the engine has to push
     wx, wy = weather.get("wind", (0.0, 0.0))
     N, K, LN, HD, UG = LINE["N"], LINE["k"], LINE["l"], LINE["hd"], LINE["U"]
     G, MU = P["g"], P["mu"]
@@ -2366,9 +2526,11 @@ def drive(state):
                         best, mv = q, m_
         CAR["mv"] = mv
     pit = want_pit(me, state, weather, laps_left)
+    if BOX_EARLY and not quali and ses.get("type") == "race" and (box_early(me, state, ses) or CAR.get("early") == me["laps"]) and not pit:
+        pit, CAR["early"] = True, me["laps"]                     # once decided it stands for the lap
     if not quali:
         tyre = CAR["tyres"][0]
-        pit = box_turn(me, state, pit, CAR["tyres"][1] or me["damage"] > 0.25 or (laps_left is not None and laps_left <= 2)
+        pit = box_turn(me, state, pit, CAR["thirsty"] or CAR["tyres"][1] or me["damage"] > 0.25 or (laps_left is not None and laps_left <= 2)
                        or tyre in ("inter", "wet") or me["tyre"] in ("inter", "wet")
                        or max(q["wear"] for q in me["wheels"].values()) > 0.72 if me.get("wheels") else True)
     if quali:
@@ -2378,7 +2540,7 @@ def drive(state):
         lap_energy(me, 0.0 if laps_left == 1 else 0.2, laps_left == 1)
     dmgd = kd * (1 - 0.35 * me["damage"])
     watch(state)
-    v_cap, air = plan_moves(state, me, pit, jc, v, e, nc, 0.96 * mu_now, dmgd * (1 - 0.18 * me.get("wake", 0.0)), (pw / m, cdd), uc)
+    v_cap, air = plan_moves(state, me, pit, jc, v, e, nc, 0.96 * mu_now, dmgd * (1 - 0.18 * me.get("wake", 0.0)), (pw / md, cdd), uc)
     rush = False
     if quali and CAR.get("run") == "out" and right:
         tl, togo = ses.get("time_left"), 1.0 - me["s"] / TRACK["length"]
@@ -2412,6 +2574,7 @@ def drive(state):
     bl_, br_ = rubber(me, 0.62, 0.38), rubber(me, 0.38, 0.38)
     dry_wet = me["tyre_grip_factor"] / max(0.05, me.get("road_grip", 1.0) * rubber_now(me))
     cells = [p["lines"] for p in state["ahead"]]
+    wet0 = grip_at(me["tyre"], me.get("wetness", wn)) if WET_AHEAD and wn > 0.01 else 0.0
     NL, SF = LINE["n"], LINE["surf"]
     airs = None
     if isinstance(air, list):                                # node by node; what we feel now fades out over the first 20 m
@@ -2459,7 +2622,11 @@ def drive(state):
         jj = (j + i) % N
         dist -= 4.0
         nj = NL[jj]
-        cg = cells[min(40, int(dist / 10.0 + 0.5))]["left" if nj > 2.5 else "right" if nj < -2.5 else "center"]["grip"] * dry_wet * MU
+        if WET_AHEAD and shifting:
+            nj += PK[i][0]                                   # the lane the path is really in there
+        cg = cells[min(40, int(dist / 10.0 + 0.5))]["left" if nj > 2.5 else "right" if nj < -2.5 else "center"]
+        cg = cg["grip"] * dry_wet * MU * (max(0.75, min(1.3, grip_at(me["tyre"], cg.get("wetness", wn)) / wet0)) if wet0 > 0.0 else 1.0)
+        nj = NL[jj]
         kk = K[jj]
         if shifting:
             d0, kk = PK[i]
@@ -2543,7 +2710,7 @@ def drive(state):
     circ = math.sqrt(max(0.0, (0.99 * grip) ** 2 - lat * lat))
     thr = brk = e_gen = 0.0
     if a_req >= 0:
-        amax = min(pw / m / v, P["max_drive_accel"])
+        amax = min(pw / md / v, P["max_drive_accel"])
         thr = min(1.0, a_req / amax, circ / amax)
         if cool and Q_TRACT:
             thr = min(thr, math.sqrt(max(0.0, (pace * grip) ** 2 - lat * lat)) / amax)
@@ -2636,7 +2803,7 @@ def drive(state):
             worth, price = le[1][j], le[2] * math.exp(4.0 * (le[3][j] - soc))
         else:
             worth, price = LINE["worth"][j], LINE["price"] * math.exp(1.5 * (0.2 - soc))
-        usable = (P["max_drive_accel"] * m * v - P["power"]) / 150e3
+        usable = (P["max_drive_accel"] * md * v - P["power"]) / 150e3
         if worth > price and soc > 0.0 and ers.get("deploy_left_mj", 0.0) > 0.0 and usable > 0.02:
             e_cmd = min(1.0, usable)
         elif worth < ERS_HARV * price and soc < 0.97:
@@ -2648,8 +2815,11 @@ def drive(state):
         bias = max(0.35, min(0.65, 0.5 - BIAS_GAIN * (q["fl"]["temp"] + q["fr"]["temp"] - q["rl"]["temp"] - q["rr"]["temp"]) / 2))
     CAR["ecmd"] = e_cmd
     CAR["dbg"] = (e, psi, v, v2, lat / max(grip, 1), thr, brk, v_cap, air, kref)
-    return {"throttle": thr, "brake": brk, "steer": max(-1.0, min(1.0, steer)), "drs": drs, "ers": e_cmd, "pit": pit,
-            "tyre": tyre, "brake_bias": bias, "manual_pit": False}
+    out = {"throttle": thr, "brake": brk, "steer": max(-1.0, min(1.0, steer)), "drs": drs, "ers": e_cmd, "pit": pit,
+           "tyre": tyre, "brake_bias": bias, "manual_pit": False}
+    if fuel_to is not None:
+        out["fuel_load"] = fuel_to
+    return out
 
 
 def rubber_now(me):

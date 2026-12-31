@@ -106,6 +106,12 @@ REG_A = 0.005          # line cost: s per (lateral grip usage)^2 summed over nod
 REG_DK = 1000.0        # line cost: squared change of curvature between nodes
 ERS_HARV = 0.35       # harvest on the throttle where a joule buys less than this share of the going price
 BIAS_GAIN = 0.0      # brake balance shift per degC of front-rear temperature difference
+WAKE_GEO = 1            # 1: the dirty air of the cars ahead is worked out for every node of the speed plan from where they will be
+WAKE_M = 0.5            # m by which a wake is taken to be wider than it is
+CAP_T = 1               # 1: behind a car we count on the braking each part of the approach leaves us; 0: on the least of the next second
+TOW = 1                 # 1: candidate paths are tried with the tow (24 % less drag) and dirty air (18 % less downforce) they would really have
+STRAIGHTS = 1           # 1: on the straights of our plan a car ahead is expected to go as fast as its engine allows, whatever its pace in the bends
+ARCS = 1                # 1: other cars' progress along the centreline allows for which side of the bend they are on
 CROWD = 0.05            # share of grip held back in corners with a car alongside
 SIDES = ((1.3, 7.6), (-7.6, -1.3), (3.6, 7.6), (-7.6, -3.6))      # parts of the road (m left of the centre) that get a racing line of their own, for driving beside others
 POLISH = 12           # restarts of the line search while parked before the start
@@ -1517,6 +1523,19 @@ def watch(state):
         t[2:] = [t[3], t[4], y, t[6], v]
 
 
+def free_nodes():
+    """For every node of the line, 1 where our plan is on a straight - little sideways load, not braking and no braking within
+    40 m - and 0 in the bends and braking zones; in between where the load is in between."""
+    UA = LINE["ua"]
+    if LINE.get("free_of") is not UA:
+        w = np.clip((UA * np.abs(LINE["ka"]) - 4.0) / 6.0, 0.0, 1.0)          # 4 to 10 m/s2 sideways
+        br = (UA - np.roll(UA, -1) > 24.0).astype(float)                   # slowing by more than 3 m/s2
+        for i in range(11):
+            w = np.maximum(w, np.roll(br, -i))
+        LINE["free"], LINE["free_of"] = 1.0 - w, UA
+    return LINE["free"]
+
+
 def rivals(state, j, v, y_me, u=0.0):
     """Cars near enough to matter and where they will be over the next STEPS*DT seconds: (list of
     [gap now, speed, lateral now, [gap at t], [lateral at t], car], gaps as an array, laterals as an array)."""
@@ -1590,6 +1609,9 @@ def rivals(state, j, v, y_me, u=0.0):
     pm, dg = P["power"] / P["mass"], P["k_drag"] * 0.95
     slow = ratio < 0.6
     front = g0[None, :] > g0[:, None] + 4.0
+    if STRAIGHTS:
+        FREE = free_nodes()
+        rl, fr0 = v0 / np.maximum(np.sqrt(UG[jl]), 3.0), FREE[jl] > 0.5      # its speed against our plan where it is, and is that a straight
     for q in range(STEPS):
         t = (q + 1) * DT
         ic = ((s0 + x - g0) / CELL).astype(int) % nc
@@ -1598,12 +1620,15 @@ def rivals(state, j, v, y_me, u=0.0):
         kn = ~np.isnan(vk)
         lim = np.where(kn, np.where(np.isnan(vk), 0, vk) * (1 + (np.minimum(1.3, ratio) - 1) * math.exp(-t / 4.0)),
                        np.maximum(0.8, np.where(ratio < 1.0, np.minimum(ratio, 1.0) + (skill - np.minimum(ratio, 1.0)) * min(1.0, 0.4 * t), skill)) * np.sqrt(UG[jq]))
+        if STRAIGHTS:                                        # on a straight: what it does against our plan now, drawing level with it
+            pf = np.where(fr0 & ~slow, np.clip(rl + (1.0 - rl) * min(1.0, 0.3 * t), 0.8, 1.05), 1.0)
+            lim = lim + (pf * np.sqrt(UG[jq]) - lim) * FREE[jq]
         up = np.minimum(12.0, pm / np.maximum(vq, 20.0)) - dg * vq * vq
         up = np.maximum(1.0, np.where(acc > 2.0, np.minimum(up, acc + 1.0), np.where(slow, np.minimum(up, 4.0), up)))
         vm = np.minimum(vq + up * DT, np.maximum(lim, vq - 40.0 * DT))
         w_ = math.exp(-(t - 0.5 * DT) / 0.3)                  # what it does now goes on for a moment
         vq = np.maximum(0.0, vm + w_ * (vq + acc * DT - vm))
-        x = x + vq * DT
+        x = x + (vq * DT / np.maximum(0.4, 1.0 - LINE["kca"][jq] * (y0 if q == 0 else YS[q - 1])) if ARCS else vq * DT)
         ic = ((s0 + x - g0) / CELL).astype(int) % nc
         jq = (jl + ((x - g0) / 4.0).astype(int)) % N
         yk = at(Y, (s0 + x - g0) / CELL, nc)
@@ -1737,6 +1762,7 @@ def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D, u_=0.0):
     x, vq, risk = np.zeros(K_), np.full(K_, v), np.zeros(K_)
     top = M - 2
     C = len(cars)
+    tow = False
     if C:
         g0 = np.array([q[0] for q in cars])[:, None]
         yo = np.array([q[2] for q in cars])[:, None]
@@ -1747,6 +1773,10 @@ def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D, u_=0.0):
         real = np.array([o[3] != "*" for o in opts])           # "*": as if the road were empty
         shy = np.array([0.0 if o[0] is mv else MORE for o in opts])      # a new path must keep a little further away than the one we are on
         VS = np.diff(XS, axis=0, prepend=g0.T) / DT
+        tow = bool(TOW and (g0 > 3.0).any())
+        if tow:                                              # which way each car points against the road, and the wake we are in now
+            SL = np.diff(YS, axis=0, prepend=yo.T) / np.maximum(1.0, VS * DT)
+            wk = np.full(K_, CAR.get("w0", 0.0))
     for q in range(STEPS):
         z = x / D
         i = np.minimum(top, z.astype(int))
@@ -1756,10 +1786,18 @@ def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D, u_=0.0):
         vl = l0 + (lim[b + 1] - l0) * f
         si = st_[b]
         v2 = vq * vq
-        a_ = mu * (g_ + dn * v2)
+        drag = amax[1]
+        if tow:
+            dnw = dn * (1.0 - 0.18 * wk)
+            a_ = mu * (g_ + dnw * v2)
+            den = ak_[b] - mu * dnw
+            vl = np.where(wk > 0.01, np.minimum(vl, np.sqrt(np.where(den > 1e-6, mu * g_ / np.maximum(den, 1e-6), 14400.0))), vl)
+            drag = drag * (1.0 - 0.24 * wk)
+        else:
+            a_ = mu * (g_ + dn * v2)
         la = v2 * ak_[b]
         f = np.minimum(np.minimum(12.8, pwm[i] / np.maximum(vq, 1.0)), 0.97 * np.sqrt(np.maximum(a_ * a_ - la * la, 0.0025 * a_ * a_)))
-        vn = np.maximum(np.minimum(vq + (f - amax[1] * v2 - sk[b] * v2 * vq) * DT, vl), vq - 40.0 * DT)
+        vn = np.maximum(np.minimum(vq + (f - drag * v2 - sk[b] * v2 * vq) * DT, vl), vq - 40.0 * DT)
         xn = x + vn * DT / si
         if C:
             z = xn / D
@@ -1769,6 +1807,11 @@ def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D, u_=0.0):
             yn = y0 + (yy_[b + 1] - y0) * np.minimum(1.0, z - i)
             dx = XS[q][:, None] - xn
             dy = np.abs(yn - YS[q][:, None])
+            if tow:                                          # a wake runs straight back from the car: in a bend the road curves away from it
+                mid = np.clip(((xn + XS[q][:, None]) * (0.5 / D)).astype(int), 0, top)
+                sd = np.abs(yn - YS[q][:, None] + SL[q][:, None] * dx + 0.5 * kc[mid] * dx * dx)
+                wk = np.where((dx > 3.0) & (dx < 80.0), (1.0 - dx / 80.0) * (1.0 - sd / (2.5 + 0.03 * dx)) * np.minimum(1.0, VS[q][:, None] / 55.0), 0.0).max(axis=0)
+                wk = np.maximum(wk, 0.0)
             if q < 9:
                 dy = np.where(ahead, np.minimum(dy, np.abs(yn - yo) + 0.4), dy)
             dy = dy - wide - shy
@@ -1778,7 +1821,8 @@ def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D, u_=0.0):
                 back = slot & lap & (dx > -3.0) & (dx < 40.0)          # it is ahead of us: slot in behind
                 gr = mu * (g_ + dn * vq * vq)                  # braking the tyres have left over from cornering
                 ab = np.sqrt(np.maximum(gr * gr - (vq * vq * ak_[base + np.minimum(top, z.astype(int))]) ** 2, (MINB * gr) ** 2)) * 0.88 + amax[1] * vq * vq
-                hold = np.where(back, np.where(gap > 0, np.sqrt(np.maximum(0.0, VS[q][:, None]) ** 2 + HOLDB * ab * np.maximum(gap - VS[q][:, None] * DT, 0.0)), 0.0), 1e3)
+                sr = si if ARCS else 1.0
+                hold = np.where(back, np.where(gap > 0, np.sqrt((np.maximum(0.0, VS[q][:, None]) * sr) ** 2 + HOLDB * ab * np.maximum(gap - VS[q][:, None] * DT, 0.0) * sr), 0.0), 1e3)
                 need = np.where(back, np.maximum(0.0, gap / DT * si), 1e3)
                 m_ = np.minimum(hold, need).min(axis=0)
                 low = np.maximum(vq - ab * DT, 0.0)
@@ -2000,7 +2044,8 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax, u=0.0):
             opts += [(o[0], None, 1.0, "*") for o, t in zip(opts, tag) if t[0] is None and o[3] == gives[0]]
             if on_line:
                 opts.append((mv, None, 1.0, "*"))
-        sc, over, out, cost, bend = explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D, u)
+        CAR["w0"] = me.get("wake", 0.0)
+        sc, over, out, cost, bend = explore(mv, opts, j, v, mu, dn / (1.0 - 0.18 * CAR["w0"]) if TOW else dn, amax, cars, XS, YS, D, u)
         if cars:
             nt = len(tag)
             free = float(sc[nt:].max())                       # cutting to the inside looks quick within the horizon, but is paid for later
@@ -2064,6 +2109,7 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax, u=0.0):
     fbl = max(fb, min(CBM, CB * math.sqrt(max(0.0, grip * grip - min(use, grip) ** 2))))
     seen = CAR.get("seen") or {}
     CAR["seen"] = {q[5]["name"]: q[1] for q in cars}
+    st_me = max(0.4, 1.0 - between(KC, j, u) * y_me) if ARCS else 1.0     # metres driven per metre of centreline where we are
     for g, vo, yo, xs, ys, o in cars:
         if (-2.5 < g < CAR_LEN + 0.5 and abs(y_me) > 5.0 and abs(yo) < abs(y_me) and yo * y_me > 0
                 and abs(y_me - yo) < 2.5 and abs(ys[2]) > abs(yo) - 0.1):      # leaning on us at the edge: let it go
@@ -2083,7 +2129,24 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax, u=0.0):
             gap = g - CAR_LEN - GAP
             ve = vo + 3.0 * max(-2.5, min(0.0, vo - seen.get(o["name"], vo)))      # already braking: it will be slower
             cap = min(cap, ve - fb * 0.12 + math.sqrt((fb * 0.12) ** 2 + 2 * fb * gap) if gap > 0 else ve - 1.0)
-        for q in range(min(STEPS, int(v / fbl / DT) + 1)):   # be able to stay behind it wherever it is going to be in our way
+        shed = None
+        if CAP_T and g < 90.0:                               # m we can drop back by each step, braking as the road allows once we have seen why
+            shed, vd, sh, xl = [], 0.0, 0.0, g
+            for q in range(STEPS):
+                tq = (q + 0.5) * DT
+                vr = (xs[q] - xl) / DT                       # where we are by then we will not be going faster than it does
+                xl = xs[q]
+                xm = max(0.0, min(v * tq, xl - CAR_LEN - GAP))
+                jj = (j + int(u + xm / 4.0)) % N
+                vs = min(v, max(vr, 10.0) * 1.03)
+                gq = mu * (P["g"] + dn * vs * vs)
+                us_ = min(vs * vs, LINE["U"][jj]) * abs(path.at(xm, K[jj], KC[jj], NL[jj], N1[jj], jj)[2])
+                aq = max(fb, min(CBM, CB * math.sqrt(max(0.0, gq * gq - min(us_, gq) ** 2))))
+                on = min(1.0, max(0.0, ((q + 1) * DT - REACT) / DT))
+                sh += (vd + 0.5 * aq * DT * on) * DT
+                vd += aq * DT * on
+                shed.append(sh)
+        for q in range(STEPS if shed else min(STEPS, int(v / fbl / DT) + 1)):   # be able to stay behind it wherever it is going to be in our way
             xq = xs[q] - CAR_LEN - GAP
             if v * (q + 1) * DT < xq - 2.0:
                 continue
@@ -2092,10 +2155,110 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax, u=0.0):
                 side = min(side, abs(path_y(xq) - yo) + 0.4)
             if side < SIDE - 0.25:
                 t = (q + 1) * DT
-                cap = min(cap, max(0.0, xq / t + 0.5 * max(fb * t, fbl * max(0.0, t - REACT) ** 2 / t)))
+                cap = min(cap, max(0.0, xq * st_me / t + max(0.5 * fb * t, shed[q] / t if shed else 0.5 * fbl * max(0.0, t - REACT) ** 2 / t)))
                 if xq < 0:
                     break
+    if WAKE_GEO:
+        air = wake_ahead(j, u, v, path_y, cars, amax)
     return cap, air
+
+
+def wake_ahead(j, u, v, path_y, cars, amax):
+    """How deep in the wake of a car ahead (0-1) each of the next HORIZON nodes of our path will be when we get there.
+    A wake runs straight back from the car for 80 m and is 2.5 m (at the car) to 4.9 m wide on each side, so in a bend
+    the car behind is beside it rather than in it."""
+    H, N = HORIZON, LINE["N"]
+    out = [0.0] * H
+    lead = [q for q in cars if 2.0 < q[0] < 130.0][:3]
+    if not lead:
+        return out
+    CX, CY, HD, NL = CENTRE["px"], CENTRE["py"], CENTRE["hd"], LINE["n"]
+    T = STEPS * DT
+    j0, U0 = CAR.get("usp") or (j, None)
+    ts, ds, t, vv = [], [], 0.0, max(5.0, v)                 # when we reach each node on an empty road
+    for i in range(H):
+        d = max(0.0, (i + 0.5 - u) * 4.0)
+        if i == 0:
+            t = d / vv
+        else:
+            k = (j + i - j0) % N
+            lim = U0[k] if U0 is not None and k < len(U0) else 14400.0
+            vn = math.sqrt(max(25.0, min(lim, vv * vv + 8.0 * (min(12.0, amax[0] / max(vv, 20.0)) - amax[1] * vv * vv))))
+            t += (d - ds[-1]) * 2.0 / (vv + vn)
+            vv = vn
+        ts.append(t)
+        ds.append(d)
+    ym = [None] * H
+    for g, vo, yo, xs, ys, o in lead:
+        if o.get("ghost"):
+            continue
+        X, Y = [g] + xs, [yo] + ys
+        ve = max(0.0, (X[-1] - X[-3]) / (2.0 * DT))
+        je = (j + int(u + X[-1] / 4.0)) % N
+
+        def xat(t):
+            f = t / DT
+            if f >= STEPS:
+                return X[-1] + ve * (t - T)
+            q = int(f)
+            return X[q] + (X[q + 1] - X[q]) * (f - q)
+
+        def yat(t):
+            f = t / DT
+            if f >= STEPS:                                   # further on it keeps its place against the line
+                return max(-8.6, min(8.6, Y[-1] + NL[(j + int(u + xat(t) / 4.0)) % N] - NL[je]))
+            q = int(f)
+            return Y[q] + (Y[q + 1] - Y[q]) * (f - q)
+        late = 0.0
+        for i in range(H):
+            t, d = ts[i] + late, ds[i]
+            xl = xat(t)
+            if xl - d > 84.0:
+                continue
+            if ym[i] is None:
+                ym[i] = path_y(d)
+            if xl - d < CAR_LEN + GAP:                       # we would be up with it there: behind it if it is in the way, else beside it
+                tb = t
+                for _ in range(60):
+                    if xat(tb + DT) >= d + CAR_LEN + GAP:
+                        break
+                    tb += DT
+                a, b = xat(tb), xat(tb + DT)
+                tb += DT * min(1.0, max(0.0, (d + CAR_LEN + GAP - a) / max(0.01, b - a)))
+                if abs(ym[i] - yat(tb)) < SIDE:
+                    late += tb - t
+                    t, xl = tb, d + CAR_LEN + GAP
+                elif xl - d < 2.0:
+                    continue
+            yl = yat(t)
+            x2 = xat(t + DT)
+            vl = (x2 - xl) / DT
+            if vl < 15.0:
+                continue
+            z = u + xl / 4.0
+            il = int(math.floor(z))
+            fl, jl = z - il, (j + il) % N
+            jn = (jl + 1) % N
+            hc = HD[jl] + wrap(HD[jn] - HD[jl]) * (fl - 0.5)
+            hl = hc + max(-0.3, min(0.3, (yat(t + DT) - yl) / max(1.0, x2 - xl)))
+            px = CX[jl] + (CX[jn] - CX[jl]) * fl - yl * math.sin(hc)
+            py = CY[jl] + (CY[jn] - CY[jl]) * fl + yl * math.cos(hc)
+            z = u + d / 4.0
+            im = int(math.floor(z))
+            fm, jm = z - im, (j + im) % N
+            jn = (jm + 1) % N
+            hm = HD[jm]
+            dx = CX[jm] + (CX[jn] - CX[jm]) * fm - ym[i] * math.sin(hm) - px
+            dy = CY[jm] + (CY[jn] - CY[jm]) * fm + ym[i] * math.cos(hm) - py
+            fx, fy = math.cos(hl), math.sin(hl)
+            gp = -(dx * fx + dy * fy)
+            if not 2.5 < gp < 80.0 or math.cos(hm - hl) < 0.8:
+                continue
+            side = max(0.0, abs(dx * fy - dy * fx) - WAKE_M)
+            w = (1.0 - gp / 80.0) * (1.0 - side / (2.5 + 0.03 * gp)) * min(1.0, vl / 55.0)
+            if w > out[i]:
+                out[i] = w
+    return out
 
 
 def corner_u(ka, mu, dn, tw):
@@ -2250,7 +2413,13 @@ def drive(state):
     dry_wet = me["tyre_grip_factor"] / max(0.05, me.get("road_grip", 1.0) * rubber_now(me))
     cells = [p["lines"] for p in state["ahead"]]
     NL, SF = LINE["n"], LINE["surf"]
-    air = 0.18 * max(air, me.get("wake", 0.0))
+    airs = None
+    if isinstance(air, list):                                # node by node; what we feel now fades out over the first 20 m
+        w0 = me.get("wake", 0.0)
+        airs = [0.18 * max(a, w0 * (1.0 - 0.2 * i)) for i, a in enumerate(air)]
+        air = max(airs)
+    else:
+        air = 0.18 * max(air, me.get("wake", 0.0))
     kerb = P["surface"]["kerb"] - 0.12 * wn                    # wet kerbs are slippery
     ers = me.get("ers") or {}
     room = HARV and ers.get("soc", 1.0) < 0.95 and not sliding
@@ -2307,7 +2476,7 @@ def drive(state):
         ka = ks[i] = abs(kk)
         mu = cg * gu * (gl_ if kk > 0 else gr_)
         vv = math.sqrt(un)
-        kdn = dmgd * (1 - air * min(1.0, vv / 55.0)) if air > 0 else dmgd
+        kdn = dmgd * (1 - airs[i]) if airs is not None else dmgd * (1 - air * min(1.0, vv / 55.0)) if air > 0 else dmgd
         uc = corner_u(ka, mu, kdn, tw)
         # braking from here to the next node
         va = max(0.0, vv - tw)
@@ -2322,6 +2491,7 @@ def drive(state):
         us[i] = un
         kn = kk
 
+    CAR["usp"] = (j, us)
     # ---- speed command ----
     pos = u * LS[j] + ds
     i = 0

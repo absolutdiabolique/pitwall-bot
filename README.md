@@ -8,13 +8,29 @@ This repo contains the bot source and a benchmark harness (`tools/bench.py`) —
 
 **Upload `bots/time_optimal_v3.py`**: it is the fastest of the bots here in every solo test, dry, wet and in qualifying.
 
-### `bots/time_optimal_v3.py` — minimum-time line, exact-model tracking, simulated traffic decisions (Dec 30 2026)
+### `bots/time_optimal_v3.py` — minimum-time line, exact-model tracking, simulated traffic decisions (Dec 31 2026)
 
 - **Line and car**: when it loads (it stops itself after 2.3 s; the game restarts a bot that is silent for 3 s) it finds a rough line that minimises lap time under a model of the game's own physics, using the kerbs, picks the fastest legal setup for that track, then refines the line for that car. It keeps improving the line during the race for the real wind, road grip, tyres and wetness.
 - **Driving**: predicts the car one control tick ahead with the game's equations and follows the line at 98.5 % of the grip that is really there. Slowest corner on technical/12: 87 → 123 km/h; on Classic: 134 → 168 km/h.
 - **Battery, tyres, stops**: spends battery where a joule saves most time; plans all remaining stops together from the most worn wheel, and follows the forecast when rain is about.
 - **Traffic**: learns where each rival drives and how fast, and simulates a few dozen paths 3.6 s ahead among them: racing lines made for one side of the road, lanes, smooth ways round a car, and ways back to the line. It leaves its line only when a car on it really costs time, and takes the inside on the way to the first corner. A touch is priced closer to what it really costs, and behind a slower car it follows at the distance its brakes allow, plus half a second to react. Recovers from knocks, spins and being pinned to a wall.
 - **Qualifying**: the session starts on mediums, so one flat-out lap, in for softs, then runs of an out lap, one flat-out lap and an in lap. The out lap sets the tyres up for the lap that counts: gentle where a flat-out lap overheats them on that track that day, hard where it leaves them cold. A lap that is 0.7 s down on our best is given up for new tyres.
+
+**Following and passing update (Dec 31 2026).** Three faults in how the bot pictured the car ahead, found in traces of single passes:
+
+- *Dirty air*: a wake runs straight back from a car, so in a bend the car behind is beside it. The bot assumed 56-67 % of full dirty air through corners where the game gave 0-13 %, and slowed for it. The speed plan now works out the wake at every node from where the cars ahead will be (it matches the real wake with a correlation of 0.94), and trial paths get the tow and the dirty air they would really have.
+- *Bends*: other cars' progress was counted along the centreline at their speed, so a car on the inside of a tight bend looked about 10 % slower than it was. Our own line then looked blocked and the bot dropped back or jumped to a slow lane (11 m behind became 98 m in one corner).
+- *Straights*: in the first laps a car ahead was expected to slow to 80-86 % of our speed on the straights (its pace in the bends, or its speed there on the standing-start lap). Error of its predicted place 1.5 s on, lap 1 straights: 8.0 m -> 2.7 m.
+
+| Test | Before | Now |
+|---|---|---|
+| One car catching one other: 144 runs on 6 tracks, cars 8 % and 4 % slower in the corners and equal on the straights, caught on lap 1 or later. Time lost against driving alone | 3.52 s | **2.62 s** (0.90 +- 0.44 less) |
+| Same runs: not past by the end | 15 of 144 | **7 of 144** |
+| Same runs: light contacts per run | 0.03 | 0.06 |
+| Whole race days, 12 laps, 22 cars, each run twice with the settings of our six teams swapped (seeds 5800-5815, 96 team comparisons): race time | | **no measurable change**: bends -0.07 +- 0.18 %, straights +0.26 +- 0.19 %, dirty air and tow +0.08 +- 0.19 % |
+| Alone, qualifying, rain (6 tracks each) | | the same (-0.09 %, +0.04 %, +0.02 %) |
+
+So it gets past a single car sooner and is not measurably different in a pack; the bend change brings slightly more light contact (0.3 +- 0.2 more knocks per car in a 12-lap race, no extra damage or penalties). Tried and left out: staying in the tow on straights (-0.14 +- 0.18 % in race days), moving into the tow of a car on another line (4.6 s lost per pass against 2.8), following a close rival at its own speed place by place (quicker past close cars, slower past slow ones), softer recovery after a knock (-0.35 +- 0.29 %).
 
 **Qualifying update (Dec 30 2026, evening).** On the site the fastest lap was about a second off the best bot's. Most of that was tyre temperature: softs give their best within 8 degC of 86 degC, and the old out lap (75 % of the grip) brought them to the line at 98 degC on a warm day, 117 degC by the end of the lap. The out lap now steers the hottest wheel to a temperature chosen from what the first flat-out lap of the session did to the tyres. Second fault: a car that wanted to pit while in a lane beside another car drove past the pit entry and lost a lap (also possible in a race). Measured through the game's own race director with the air temperature drawn per session as on the site (16-31 degC), against the version before (`7b26fa1`) in the traffic and race-day rows, and against the old out lap (same file, old settings) in the single-car rows:
 

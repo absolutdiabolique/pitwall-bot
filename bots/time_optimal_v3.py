@@ -95,6 +95,9 @@ SPEED_W = 1.5        # s, what a m/s at the end of a rollout is worth in metres
 STAY = 1.8            # m of progress another lane must gain before we change our mind
 LINE_BONUS = 0.8      # m, preference for being on the planned line
 GAP = 1.0            # m kept behind a car we follow
+GHOSTS = 1           # 1: a car just out of the pits counts as soon as it will be solid before we are through it (0: never, as before)
+GHOST_S = 2.0        # s for which such a car cannot be touched (the game's PIT_EXIT_GHOST_S)
+BACK_S = 0.0         # s: cars behind that reach us within this time count too (0: only those 14 m behind, as before)
 FOLLOW_B = 11.0       # m/s2 of braking advantage assumed over the car ahead
 COARSE = 2            # the car is picked with a line made of every COARSE-th node
 SHARE = 0.35          # of the time at load that goes into that
@@ -1520,11 +1523,21 @@ def rivals(state, j, v, y_me, u=0.0):
     N, NL, UG, HD, LN, CL = LINE["N"], LINE["na"], LINE["ua"], LINE["hd"], LINE["l"], CENTRE["l"]
     L, tab, ways = TRACK["length"], CAR.get("tab") or {}, CAR.get("ways") or {}
     near = []
+    now, out = (state.get("session") or {}).get("t", 0.0), CAR.setdefault("gh", {})
+    was, CAR["ght"] = CAR.get("ght", now), now
     for o in state["cars"]:
-        if o["in_pit"] or o["ghost"] or o["status"] != "track":
+        if o["in_pit"] or o["status"] != "track":
+            out[o["name"]] = None                            # in the lane: note the moment it comes out
             continue
+        if o["ghost"]:
+            if out.get(o["name"], 0.0) is None:
+                out[o["name"]] = was                         # out since we last looked: untouchable from then
+            left = max(0.0, GHOST_S - (now - (out.get(o["name"]) or -9.0)))
+            room, dv = o["track_gap"] - CAR_LEN, v - o["speed"]
+            if not GHOSTS or room < 0.0 or dv <= 0.0 or room < dv * left - 6.0 * left * left - 2.0:
+                continue                                     # beside us, pulling away, or we are in it before it turns solid
         g = o["track_gap"] + (o["speed"] - v) * 0.05
-        if not -14.0 < g < 160.0 or (g < -(CAR_LEN + 1.0) and o["speed"] < v + 3.0):   # those behind have to look out for us
+        if not -14.0 - BACK_S * max(0.0, o["speed"] - v) < g < 160.0 or (g < -(CAR_LEN + 1.0) and o["speed"] < v + 3.0):   # those behind have to look out for us
             continue
         near.append((g, o))
     if not near:

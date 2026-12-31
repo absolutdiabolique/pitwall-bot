@@ -484,6 +484,10 @@ from the back of the grid and nothing from the front. This is the largest piece 
   it turned solid (60-115 km/h). (2) Our slow out-lap car is hit from behind (11 of 20, loganoe's bot). (3) Cold days on fast tracks: grip from heat stays at 0.96-0.99; only weaving or brake pulses could warm the tyres. (4) The last flying lap
   starts about 80 s before the flag on average. (5) A tow on a power track is worth 0.3 s (one old-version car qualified 0.35 s ahead of its twins that way).
 - Seeds looked at in this pass: 3000-3423 in part, 3500-3511, 3600-3607, 3700-3703, 3800-3815, 3900-3915.
+- *Late on Dec 30*: open item (1) is fixed (`GHOSTS = 1` in `rivals()`: a car out of the pits counts once `room < dv * left - 6 * left^2 - 2`, i.e. when we cannot be past it before it turns solid). Open item (2), cars from
+  further behind (`BACK_S = 2.5`): hits 0.22 -> 0.20, best lap -0.09 % +- 0.07, left off. Open item (3), brake pulses on the straights of the out lap until the hottest wheel is at its aim: tyres arrive 10-20 degC warmer (grip from
+  heat 0.961 -> 0.988 on power/3810) and the lap is the same to 0.02 s; dropped. Rivals' fixed setups (downforce 10, drag 3-5) in our bot: 3.5-5.8 % slower on fast tracks, equal on street and technical ones; no change.
+  Seeds: 4001-4012, 4100-4115, 4200-4211.
 
 **What did not work**
 - Simulating a few braking shares ahead when too fast for a corner. It looked good in the knock test (worst tenth 4.3 -> 3.5 s) and won every race on fast tracks, but on tight

@@ -465,6 +465,26 @@ from the back of the grid and nothing from the front. This is the largest piece 
 - Tyre level 4 against 6, 7, 8 alone over 50 laps on ten unused tracks (seeds 2900-2909): -0.05, +0.08, +0.05 % on average, from -0.6 to +0.4 by track (a stop saved on three of ten, weight lost on all). Not changed.
 - Seeds looked at in this pass: 301-310, 2000-2119, 2200-2279, 2300-2425, 2430-2437, 2450-2465, 2466-2501, 2600-2602, 2700-2737, 2760-2762, 2780-2784, 2800-2807, 2900-2909.
 
+**Seventh pass, Dec 30 evening: the qualifying lap.** On the site the fastest lap was about 1 s off the best bot's. What decides a flying lap is settled before it starts:
+- *Tyre temperature* (`race/dynamics.py`): best at soft 86, medium 94, hard 101 degC; nothing lost within +-8 degC, then `((|d|-8)/88)^2` on the cold side, `/67` on the hot side. New tyres are 72 degC. Heat per wheel is
+  `(.34 + 2.15 usage^2 + 3 sliding) x 4 x load share`, cooling `(.013 + .00013 v)(T - road)`, road = air + 12, air uniform 16-31 degC per race from a secret seed. `me["wheels"][k]["temp"]` gives the bot each wheel.
+  On the copy of the site's Saint-Avel at 26.7 degC air: out lap at 75 % of the grip -> 87/98/89/100 degC at the line, 98/116/100/117 at the end, lap 48.85; at 40 % and gentle on the throttle -> 76/84/78/87, lap 47.74.
+- *It depends on the day and the track*: on cool days and fast tracks a flat-out lap leaves the tyres at 65-75 degC whatever the out lap, and a gentle one loses 0.1 s. So the bot measures the hottest wheel's mean over a flat-out lap `F`
+  (the session's first lap is one: v2 cars start boxed on mediums and cannot change in the box) and aims the hottest wheel on the out lap at `best + clamp(-12, 4, 2 (best - F) - 4)`: `F` 4 degC over the best -> as cool as possible, 4 under -> as
+  warm as possible (it then drives at 90 %). In the 12-track test, wherever the aim mattered, the best fixed aim was the one this rule picks (`F` >= 90: -12; `F` <= 82: 0 or +4; no track fell between).
+- *Wear*: grip falls by 0.16 x wear and an out lap alone puts 0.12-0.18 on softs. *Rubber*: each car passing a 40-m cell adds 0.6 % rubber to its lane (lanes split at +-2.5 m), 5 % grip when full; with 11 cars the road gains 3-4 % over a session,
+  so the last lap is the fast one. Alone each lap adds next to nothing, so compare equal lap numbers in single-car tests (the conclusions here hold on the first flying lap as well).
+- *Pit entry from a lane*: `plan_moves` only steered for the entry when the racing line itself was wide of it; in a lane beside somebody the car stayed there and drove past. Now it looks at where the planned path is at the entry.
+- *Harness lesson*: the solo tools build the weather with seed 7 (air always 26.7 degC, the hot side) and my Director harness had a fixed clock (the same air in every session of a slot). `DAYS=1` now moves the clock a day per session.
+  A session with one car takes 15 s of computing and is exact to 0.05-0.1 s (the setup choice flips between near ties from run to run), so 12-16 tracks x 5 settings is a three-minute experiment.
+- Results: README. Tried and dropped: out-lap pace planned from the time left (+0.02 % +- 0.05, 24 sessions), giving up laps 0.7 s down (-0.03 % +- 0.05 and -0.10 +- 0.12 in two sets: kept, it halves the spoiled laps), a gap to the car ahead
+  before the lap (0.0), run-up from 450 m instead of 900 m (+0.03 s), braking at 60 % on the out lap (+0.04 s), a bigger battery for the qualifying car (race-day places 8.0 against 8.8-10.0 with it), less grip or softer braking in the race
+  (GRIP_USE 0.95/0.92: +0.4/+0.9 s a lap for -0.3/-2 degC), setups chosen for less grip (site track +0.6 %, technical/2906 -0.8 %, mean 0).
+- Open: (1) a car just out of the pits appears in the middle of the road at the lane's end, untouchable for 2 s; `rivals()` skips such cars, so four of 20 contacts in the traffic test were our car at full speed running into one the moment
+  it turned solid (60-115 km/h). (2) Our slow out-lap car is hit from behind (11 of 20, loganoe's bot). (3) Cold days on fast tracks: grip from heat stays at 0.96-0.99; only weaving or brake pulses could warm the tyres. (4) The last flying lap
+  starts about 80 s before the flag on average. (5) A tow on a power track is worth 0.3 s (one old-version car qualified 0.35 s ahead of its twins that way).
+- Seeds looked at in this pass: 3000-3423 in part, 3500-3511, 3600-3607, 3700-3703, 3800-3815, 3900-3915.
+
 **What did not work**
 - Simulating a few braking shares ahead when too fast for a corner. It looked good in the knock test (worst tenth 4.3 -> 3.5 s) and won every race on fast tracks, but on tight
   tracks contacts went from 0.4-0.9 to 2.4-2.9 per car and track limits doubled. It knew neither the car ahead nor the +5 s for four wheels off, and **the knock test only measured

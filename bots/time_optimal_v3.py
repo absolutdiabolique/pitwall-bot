@@ -12,7 +12,8 @@ How it works, in the order things happen:
             the line) 3.6 s ahead among them in explore() and takes the best one; on the way to the first corner the inside
             is worth extra; slide_out() decides whether to brake after a knock.
   strategy  tyre_plan() / want_pit() choose compound and stops from wear and the rain forecast; ers_plan() / lap_energy()
-            spend the battery where a joule saves most time; quali_step() runs out-lap, one flat-out lap, in-lap.
+            spend the battery where a joule saves most time; quali_step() runs out-lap, one flat-out lap, in-lap: the out
+            lap cools or warms the tyres for the lap, depending on what a flat-out lap does to them on that track that day.
 
 Needs numpy. Measured results and the reasoning behind the constants: README.md and notes.md section 7.
 """
@@ -32,7 +33,23 @@ GRIP_USE = 0.985       # fraction of true grip used for cornering in the live sp
 BRAKE_USE = 0.97      # fraction of the friction circle used while braking in the live speed plan
 EDGE = 8.2           # m, furthest the car centre goes from the centreline (white line at 7.5; past 8.5 all wheels are off)
 EDGE_Q = 8.78         # m, the same in qualifying, where only the centre past 8.9 counts
-OUT_LAP = 0.75        # share of the usual grip used on a qualifying out lap: saves the soft tyres for the lap that counts
+OUT_LAP = 0.4         # share of the usual grip used on a qualifying out lap: the soft tyres must be cool and fresh at the line,
+#                       hot ones cost a second on the lap that counts
+Q_LAUNCH = 900.0      # m before the line where the out lap turns into the run-up to the flying lap
+Q_TRACT = 1           # 1: the out lap also accelerates gently (the tyres heat up under power as well)
+Q_BRAKE = 0.0         # share of the usual braking on the out lap, if more than OUT_LAP: less in the way of cars braking late behind
+Q_FIRST = 1           # 1: flat out on the tyres the session starts on (they come off after one lap anyway)
+Q_QUIT = 0.7          # s behind our best lap at the same place: this lap is lost, in for new tyres at the end of it (0: never)
+Q_HOLD = 7.0          # s at most to wait in the pit box so that the last flying lap starts just before the flag (0: never)
+Q_GAP = 0.0           # s of road wanted behind a car on the same kind of lap before the flying lap starts (0: none)
+Q_SAFE = 12.0         # s before the flag by which the last flying lap is planned to start
+Q_PLAN = 0            # 1: out laps as gentle as the number of runs that fit allows, between Q_FAST and Q_SLOW (0: always OUT_LAP)
+Q_FAST, Q_SLOW = 0.5, 0.33
+Q_AIM = -8.0          # degC against the tyre's best temperature that the hottest wheel is kept at on the out lap (None: fixed pace)
+Q_ADAPT = 1           # 1: that aim follows what a flat-out lap does to the tyres here today, between Q_COLD and Q_WARM
+Q_COLD, Q_WARM = -12.0, 4.0     # aim where a flat-out lap overheats the tyres (as cool as they get), and where it leaves them cold
+Q_STEP = 0.15         # share of the grip added per degC that the hottest wheel is below the aim
+Q_PUSH = 0.9          # most of the usual grip an out lap uses to warm cold tyres
 KERB_SOFT = 0.08      # m, blur of the asphalt/kerb grip step seen by the line optimiser
 POLE = 0.55           # closed-loop pole (per tick) of the path-tracking law
 PIT_WEAR = 0.72    # wear we never want to drive past: grip falls off a cliff after 0.75
@@ -106,7 +123,14 @@ HORIZON = 80          # path nodes (4 m each) in the live speed plan
 AUTO_SETUP = True
 SETUP_GRIP = (1.0, 0.92)         # shares of the fresh grip the car is chosen for: tyres are worn for most of a race
 TYRE_LEVEL = 4
+BATT_LEVEL = 0         # battery level of the race car
+Q_AUTO = 0             # choose the qualifying car's battery by the lap model
+Q_LEVELS = ((3, 4), (5, 4), (7, 3))      # (battery, tyre) levels it may have
+Q_GAIN = 0.15          # s the flying lap must gain before a bigger battery is taken
+QDBG = {}
+Q_BATT, Q_TYRE = 0, 4       # battery and tyre level of the team's first car, the only one that drives in qualifying (its lap places both cars); battery 0 = same car as its team mate
 SETUP = {"downforce": 3, "drag": 10, "battery": 0, "tyres": 4, "weight": 4}
+QSET = {}             # the qualifying car, if it is a different one
 
 P = {}
 TRACK = {}
@@ -490,7 +514,7 @@ def refine(state):
     kind = (state.get("session") or {}).get("type")
     if (CAR.setdefault("kind", kind) == "quali") != (kind == "quali"):      # qualifying is over: the race needs its own line
         CAR["ref"] = None
-        for q in ("env", "keep", "tg", "run", "runlap", "lap_e"):
+        for q in ("env", "keep", "tg", "run", "runlap", "lap_e", "q"):
             CAR.pop(q, None)
         if FRESH_RACE:                                      # and a clean memory: how the others drove on their qualifying, out
             keep = {q: CAR[q] for q in ("tick", "zone", "cells", "ref") if q in CAR}      # and in laps, our tyre wear and pace
@@ -597,6 +621,11 @@ def init(track, params):
         SETUP.update(choose_setup(pl, (1.0,)))
         if SETUP["downforce"] > 2 and left() > 2.2 * (t1 - left()) + 0.1:      # bends that are not flat out: the car for worn tyres
             SETUP.update(choose_setup(pl, SETUP_GRIP))
+        QSET.clear()
+        if Q_AUTO and left() > 0.5:
+            QSET.update(choose_q(pl) or {})
+        elif Q_BATT and (Q_BATT, Q_TYRE) != (BATT_LEVEL, TYRE_LEVEL):
+            QSET.update(choose_setup(pl, (1.0,), Q_BATT, Q_TYRE))
     n = np.interp(np.arange(N), np.arange(len(pl.best[1]) + 1) * float(q), np.r_[pl.best[1], pl.best[1][0]])
     pl = Planner(track, P["mu"] * PLAN_GRIP, *effects(SETUP), EDGE)
     pl.best = (1e9, n)
@@ -615,19 +644,21 @@ def stat_cost(l):
     return l * l / 4.0 + l
 
 
-def choose_setup(pl, grips):
-    """Fastest legal car for this line under the lap model (tyre level fixed: it only pays off over a stint)."""
+def choose_setup(pl, grips, batt=None, tyre=None):
+    """Fastest legal car for this line under the lap model (tyre and battery levels fixed: they pay off over a stint or a single lap)."""
+    batt = BATT_LEVEL if batt is None else batt
+    tyre = TYRE_LEVEL if tyre is None else tyre
     g = pl.geom(pl.best[1])
     k, l, sf = g[5], g[4], pl.surface(pl.best[1])[0]
     keep, mus = (pl.kd, pl.cd, pl.m, pl.pw), pl.mus
     best = None
     for D in range(11):
         for R in range(4, 11):
-            left = 60.0 - stat_cost(D) - stat_cost(R) - stat_cost(TYRE_LEVEL)
+            left = 60.0 - stat_cost(D) - stat_cost(R) - stat_cost(tyre) - stat_cost(batt)
             if left < 0:
                 continue
             W = max(w for w in range(11) if stat_cost(w) <= left + 1e-9)
-            lv = {"downforce": D, "drag": R, "battery": 0, "tyres": TYRE_LEVEL, "weight": W}
+            lv = {"downforce": D, "drag": R, "battery": batt, "tyres": tyre, "weight": W}
             pl.kd, pl.cd, pl.m = effects(lv)
             T = 0.0
             for q in grips:
@@ -640,7 +671,45 @@ def choose_setup(pl, grips):
     return best[1]
 
 
+def choose_q(pl):
+    """The car for qualifying, if a bigger battery makes one flying lap faster under the lap model: full at the line, up to
+    4 MJ spent, soft tyres. On twisty tracks braking fills a small battery often enough and the weight only costs."""
+    g = pl.geom(pl.best[1])
+    k, l, sf = g[5], g[4], pl.surface(pl.best[1])[0]
+    keep = pl.kd, pl.cd, pl.m, pl.pw, pl.mus, getattr(pl, "worth", None), getattr(pl, "price", None)
+    pl.mus = pl.mus * WET_GRIP["soft"][0]
+
+    def flying(lv):
+        pl.kd, pl.cd, pl.m = effects(lv)
+        pl.pw = [P["power"]] * pl.N
+        mj = 2.0 + 0.3 * lv["battery"]
+        T, V = pl.ers_plan(k, l, sf, mj)
+        pl.v0 = float(V[-1])
+        T, V = pl.ers_plan(k, l, sf, mj)
+        pl.v0 = None
+        return T
+    best = (flying(SETUP) - Q_GAIN, None)
+    QDBG.clear()
+    QDBG[0] = best[0] + Q_GAIN
+    for b, t in Q_LEVELS:
+        lv = choose_setup(pl, (1.0,), b, t)
+        T = flying(lv)
+        QDBG[b] = T
+        if T < best[0]:
+            best = (T, lv)
+    pl.kd, pl.cd, pl.m, pl.pw, pl.mus, pl.worth, pl.price = keep
+    return best[1]
+
+
 def setup(ctx):
+    """The team's first car is the only one that drives in qualifying, and its lap places both cars on the grid: it gets the
+    car for one fast lap. The two cars are separate copies of this script and only know their id here: the first car is
+    asked first and (as the game hands out ids) has the odd one. If either is not so, both get the race car."""
+    cid = ctx.get("car_id") if isinstance(ctx, dict) else None
+    if QSET and isinstance(cid, int):
+        seen = np.__dict__.setdefault("_pw_first_car", {})      # the one thing both copies can see
+        if seen.setdefault((ctx.get("race_id"), globals().get("__file__")), cid) == cid and cid % 2 == 1:
+            return dict(QSET)
     return dict(SETUP)
 
 
@@ -1068,9 +1137,21 @@ def quali_drs(me):
     return CAR.get("run") == "hot"
 
 
-def quali_step(me):
-    """Qualifying runs: out lap (fill the battery), one flat-out lap on everything we have, back in for new tyres."""
+def q_times(Q):
+    """What a run takes: the flying lap, from its end to leaving the pit box, from there to the start of the next one."""
+    H = Q["best"] or 0.97 * LINE["T"]
+    return H, Q.get("I") or 1.55 * H, Q.get("R") or (0.42 + 1.1 / math.sqrt(OUT_LAP)) * H
+
+
+def quali_step(me, ses, right):
+    """Qualifying runs: a gentle out lap, one flat-out lap on everything we have, back in for new tyres. A flying lap that
+    is Q_QUIT s behind our best one at the same place is lost: in at the end of it, a lap sooner than otherwise."""
+    now, left = ses.get("t", 0.0), ses.get("time_left")
+    Q = CAR.get("q")
+    if Q is None:
+        Q = CAR["q"] = {"best": None, "ref": None, "sp": {}, "t0": None, "end": None, "rel": None, "quit": 0, "laps": []}
     if me.get("in_pit"):
+        q_heat(Q)
         CAR["run"], CAR["runlap"] = "out", None
         return
     if CAR.get("runlap") is None:
@@ -1078,9 +1159,76 @@ def quali_step(me):
         CAR.setdefault("run", "out")
     elif me["laps"] != CAR["runlap"]:
         CAR["runlap"] = me["laps"]
-        CAR["run"] = {"out": "hot", "hot": "in"}.get(CAR["run"], "in")
-        if CAR["run"] == "hot" and me.get("ers"):
-            lap_energy(me, 0.0, True)
+        was = CAR["run"]
+        q_heat(Q)
+        if was == "hot" and Q["t0"] is not None:
+            lap = now - Q["t0"]
+            Q["laps"].append(round(lap, 2))
+            if Q["best"] is None or lap < Q["best"]:
+                Q["best"], Q["ref"] = lap, Q["sp"]
+            Q["end"] = now
+        CAR["run"] = ("hot" if right else "out") if was == "out" else "in"       # no flying lap on tyres that are about to come off
+        if CAR["run"] == "hot":
+            if Q["rel"] is not None:
+                Q["R"], Q["rel"] = now - Q["rel"], None
+                H = Q["best"] or 0.97 * LINE["T"]                # how long the out lap really took against the rule of thumb
+                Q["k"] = max(0.7, min(1.4, (Q["R"] - 0.4 * H) / (H * (1.22 / math.sqrt(Q.get("pace", OUT_LAP)) - 0.17))))
+            Q["t0"], Q["sp"] = now, {}
+            if me.get("ers"):
+                lap_energy(me, 0.0, True)
+    if CAR["run"] == "hot" and Q["t0"] is not None:
+        k = int(me["s"] // 50.0)
+        if k not in Q["sp"]:
+            Q["sp"][k] = now - Q["t0"]
+            ref = Q["ref"]
+            if Q_QUIT and ref and k in ref and Q["sp"][k] - ref[k] > Q_QUIT and me.get("distance_to_pit_entry", 0.0) > 150.0:
+                H, I, R = q_times(Q)
+                if left is None or left - H * (1.0 - me["s"] / TRACK["length"]) - 0.55 * H - R > Q_SAFE:      # time for one more run
+                    CAR["run"], Q["end"] = "in", None
+                    Q["quit"] += 1
+    if me.get("wheels") and (CAR["run"] == "hot" or (CAR["run"] == "out" and not right and Q_FIRST)):      # flat out
+        Q["hs"], Q["hn"] = Q.get("hs", 0.0) + max(q["temp"] for q in me["wheels"].values()), Q.get("hn", 0) + 1
+        if Q.get("hp") is not None:
+            Q["hd"] = Q.get("hd", 0.0) + min(100.0, (me["s"] - Q["hp"]) % TRACK["length"])
+        Q["hp"] = me["s"]
+
+
+def q_heat(Q):
+    """The hottest tyre's mean temperature over a flat-out lap: what this track does to tyres today. Kept: the hottest lap."""
+    if Q.get("hn") and Q.get("hd", 0.0) > 0.6 * TRACK["length"]:
+        Q["F"] = max(Q.get("F", 0.0), Q["hs"] / Q["hn"])
+    Q["hs"], Q["hn"], Q["hd"], Q["hp"] = 0.0, 0, 0.0, None
+
+
+def q_release(me, ses):
+    """In the pit box in qualifying: go when the road is clear, but first wait as long as the crew lets us (8 s) if that puts
+    the last flying lap nearer the flag: the track is fastest then."""
+    Q, pit = CAR.get("q"), me.get("pit") or {}
+    now, left = ses.get("t", 0.0), ses.get("time_left")
+    if Q is None or pit.get("state") != "boxed" or not pit.get("serviced"):
+        if Q is not None and Q.get("b0") is not None:        # on our way out
+            if Q["end"] is not None:
+                Q["I"], Q["end"] = Q["b0"] - Q["end"], None
+            Q["rel"], Q["b0"] = now, None
+        return "auto"
+    if Q.get("b0") is None:                                  # the crew is done: how gently and how late can this run go?
+        Q["b0"], Q["wait"], Q["pace"] = now, 0.0, OUT_LAP
+        H, I, R = q_times(Q)
+        k = Q.get("k", 1.0)
+        out = lambda p: k * H * (1.22 / math.sqrt(p) - 0.17) + 0.4 * H      # s from the box to the line at that share of the grip
+        if left is not None and Q_PLAN and left - Q_SAFE > out(Q_FAST):
+            n = 1 + int((left - Q_SAFE - out(Q_FAST)) // (H + I + out(Q_FAST)))      # runs that still fit
+            each = (left - Q_SAFE - (n - 1) * (H + I)) / n                           # s each may take from the box to the line
+            x = (each - 0.4 * H) / (k * H) + 0.17
+            Q["pace"] = max(Q_SLOW, min(Q_FAST, (1.22 / x) ** 2))
+            Q["wait"] = max(0.0, min(Q_HOLD, each - out(Q["pace"])))
+        elif left is not None and Q_HOLD:
+            first = left - R - Q_SAFE                        # s to the flag when this run's lap starts
+            if first > 0.0:
+                more = int(first // (H + I + R))             # runs after this one
+                Q["wait"] = min(Q_HOLD, (first - more * (H + I + R)) / (more + 1))
+        Q["out"] = out(Q["pace"]) - 0.4 * H
+    return False if now - Q["b0"] < Q["wait"] else "auto"
 
 
 def drive_pit_lane(me):
@@ -1747,7 +1895,8 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax, u=0.0):
         if mv.q:                                             # as a lane from where we are
             d0, d1, _ = mv.at(0.0, *here_)
             mv = CAR["mv"] = Move(Quint(1.0, 0.0, 0.0, 1.0, 1.0), Quint(n_ + d0, n1_ + d1, 0.0, n_ + d0, 20.0))
-        if NL[(j + int(to_entry / 4.0) + 1) % N] > 2.8:
+        there = mv.y.d1 if mv.w.d1 != 0.0 else NL[(j + int(to_entry / 4.0) + 1) % N]      # where this path is at the entry:
+        if there > 2.8:                                      # in a lane beside somebody the line itself is no help
             mv.lane(2.5, max(40.0, to_entry - 5.0))
     elif not entry and CAR.pop("pitmove", None):
         mv.line(100.0)
@@ -1972,12 +2121,13 @@ def drive(state):
     if quali:
         if me["status"] == "track":
             CAR.setdefault("zone", {})[int(me["s"] / 20.0)] = 1.0 if me.get("drs_zone") else 0.0
-        quali_step(me)
+        right = me["tyre"] == tyre or grip_at(tyre, wn) <= 1.03 * grip_at(me["tyre"], wn)       # the tyres for the lap that counts are on
+        quali_step(me, ses, right)
     if me.get("in_pit") or me["status"] != "track":
         CAR["j"] = CAR["mv"] = None
         box_turn(me, state, True, True)
         out = drive_pit_lane(me)
-        out.update(drs=0, ers=0.0, pit=False, tyre=tyre, release="auto", brake_bias=0.5, manual_pit=True,
+        out.update(drs=0, ers=0.0, pit=False, tyre=tyre, release=q_release(me, ses) if quali else "auto", brake_bias=0.5, manual_pit=True,
                    service={"tyres": 4, "compound": tyre, "repair": me["damage"] > REPAIR_MIN})
         return out
     lv = me.get("setup") or SETUP
@@ -2053,6 +2203,17 @@ def drive(state):
     dmgd = kd * (1 - 0.35 * me["damage"])
     watch(state)
     v_cap, air = plan_moves(state, me, pit, jc, v, e, nc, 0.96 * mu_now, dmgd * (1 - 0.18 * me.get("wake", 0.0)), (pw / m, cdd), uc)
+    rush = False
+    if quali and CAR.get("run") == "out" and right:
+        tl, togo = ses.get("time_left"), 1.0 - me["s"] / TRACK["length"]
+        H_, _, R_ = q_times(CAR["q"])
+        rush = tl is not None and tl - CAR["q"].get("out", R_ - 0.4 * H_) * togo < 2.0          # the flag is nearly out: get to the line
+        if Q_GAP and not rush and togo * TRACK["length"] > Q_LAUNCH:
+            for o in state["cars"]:                              # a car ahead on the same kind of lap: drop back now, not on the lap that counts
+                g = o.get("track_gap", -1.0)
+                if o["in_pit"] or o["status"] != "track" or not 0.0 < g < Q_GAP * max(v, 20.0) or o["speed"] < 0.7 * v:
+                    continue
+                v_cap = min(v_cap, o["speed"] * (0.75 + 0.25 * g / (Q_GAP * max(v, 20.0))))
     slow = CAR.get("slow", 0)
     slow = CAR["slow"] = slow + 1 if me["speed"] < 4.0 and (me["laps"] > 0 or me["s"] > 60.0 and abs(nc) > 8.5) else max(0, slow - 3)
     if slow > 40:                                                # blocking each other at the wall: stop waiting for the other car
@@ -2092,8 +2253,15 @@ def drive(state):
     bu, gu = (BRAKE_USE - SHIFT_B, GRIP_USE - SHIFT_G) if shifting else (BRAKE_USE, GRIP_USE)
     if CAR.get("side"):
         bu, gu = bu - CROWD, gu - CROWD
-    if quali and CAR.get("run") == "out" and TRACK["length"] - me["s"] > 900.0:
-        bu, gu = bu * OUT_LAP, gu * OUT_LAP
+    cool = quali and CAR.get("run") == "out" and TRACK["length"] - me["s"] > Q_LAUNCH and not rush and (right or not Q_FIRST)
+    if cool:
+        pace = CAR["q"].get("pace", OUT_LAP)
+        if Q_AIM is not None and me.get("wheels"):           # cold day: the tyres need work to reach the line warm; hot day: none
+            hot, best, aim = max(q["temp"] for q in me["wheels"].values()), BEST_TEMP.get(me["tyre"], 86), Q_AIM
+            if Q_ADAPT and CAR["q"].get("F"):                # 4 degC over the best on a flat-out lap: start cool; 4 under: start warm
+                aim = max(Q_COLD, min(Q_WARM, 2.0 * (best - CAR["q"]["F"]) - 4.0))
+            pace = max(Q_SLOW, min(Q_PUSH, pace + Q_STEP * (best + aim - hot)))
+        bu, gu = bu * max(pace, Q_BRAKE), gu * pace
     LS = LN
     if shifting:
         LS, CL = {}, CENTRE["l"]
@@ -2194,6 +2362,8 @@ def drive(state):
     if a_req >= 0:
         amax = min(pw / m / v, P["max_drive_accel"])
         thr = min(1.0, a_req / amax, circ / amax)
+        if cool and Q_TRACT:
+            thr = min(thr, math.sqrt(max(0.0, (pace * grip) ** 2 - lat * lat)) / amax)
         if SPARE and room and v > 20.0 and thr < 0.97 and not sliding:
             a1 = min(amax, circ) - thr * amax                     # engine power and grip left over
             full = 250e3 * ers.get("limit", 1.0) / m / v

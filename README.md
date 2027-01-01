@@ -28,13 +28,15 @@ This repo contains the bot source and a benchmark harness (`tools/bench.py`) —
 |---|---|---|
 | 12 cars on the copied site track, 18 min, dry: times over the line per 100 laps | 6.5 (13 in 199 laps) | **1.0-1.5** (2 in 199, 3 in 198) |
 | The same track, 6 new cars and 6 old in one race, 45 min | 14 in 258 laps, 62.23 s a lap all in | **1** in 258, 62.02 s |
+| Mixed field, the far-car change on against off: 8 race days run twice with three other bots (22 cars, 50 laps, five kinds of generated track) | off | on: 0.25 +- 0.10 % **slower**, 4.5 against 3.5 contacts per car, 1.8 against 1.4 times over the line per 100 laps |
+| The same mixed field on the copied site track (4 race days run twice, 20 laps) | off | on: 0.15 +- 0.31 % faster (no difference shown), 4.2 against 5.7 times over the line per 100 laps, 2.6 against 2.0 contacts per car |
 | Heavy rain, 6 new cars and 6 without the wet-kerb fix, 27-30 min on each of three tracks: median lap | 67.60 / 64.98 / 73.87 s | **66.16 / 64.04 / 73.13 s** (2.1, 1.4 and 1.0 % faster); times over the line 7 -> 4 |
 | Alone in the rain, 12 laps on the mixed track (wet-kerb fix only) | 845 s | 839 s |
 | One car catching one other, 48 runs: time lost against driving alone | 1.92 s | **1.54 s** (0.37 +- 0.25 less); 41 -> 29 s to get past |
 | 4 hours with rain and two restarts of the bot, two cars | | 239 laps each, no penalty, no error |
 | Tyre care 9 against 4, dry, 90 min on three tracks (s a lap, stops counted) | 61.92 / 56.67 / 54.19 | 61.89 / 56.56 / 54.21 |
 
-In the dry the wet-kerb fix changes nothing (lap times equal to the last digit). What is left: about one car per 100 laps still runs wide in a first-lap crowd or when it meets dirty air in mid-bend.
+In the dry the wet-kerb fix changes nothing (lap times equal to the last digit). **The far-car change is a trade, not a plain gain.** It pays where the cars ahead are as fast as ours, which is what the site race looked like (our cars ran within 60 m of another car on most laps, and were over the line at the rate the copied track shows with the change off). Among slower bots that are being lapped it costs a little: the car arrives closer behind them and touches them more often, about one more contact per car per race. `OWN_PLAN = 0` near the top of the file switches it off and leaves everything else as it is. What is left with it on: in a field of our own cars about one car per 100 laps still runs wide (first-lap crowds, dirty air met in mid-bend); in the mixed field on the copied site track it was still four per 100 laps.
 
 **24-hour race update (Dec 31 2026, game version `48b58c6`).** The 24 Hours of Pitwalls (midnight to midnight Pacific on Jan 1 2027, 20x points, no qualifying) adds fuel: a 110 kg tank, 0.34 kg per km, 8 kg/s at a stop, and a dry tank costs 30 s and a tow. A new upload takes each car over at its next pit stop, so the bot can still be changed during the race. What is new in the bot:
 

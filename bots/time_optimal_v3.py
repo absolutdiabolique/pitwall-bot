@@ -118,6 +118,8 @@ OWN_G, OWN_M = 25.0, 6.0   #    going to be for the next 3.6 s. Without it a car
 OWN_V = 0.9             # ... and only a car that is, where it is now, at least this share of our own planned speed there: one that is slower
                         #    than we would be is one we are catching, however far ahead (without this: contact with slower cars in bends)
 OWN_T = 0.6             # ... and only a car at least this many seconds up the road: closer than that we are following it, and the careful rule holds
+                        #    Measured both ways: among cars of our own pace on a copy of a site track 1 offence against 14 and 0.3 % faster;
+                        #    among slower bots on generated tracks 0.25 % slower, with one more contact per car per race. 0 is the old careful limit
 SURF_W = 1             # 1: the kerb factor of the line is brought from the wetness it was planned for to the wetness now (0: the wet
                        #    was taken off twice once the line had been planned anew in the rain: kerbs at 0.6 instead of 0.8)
 KERB_WET = 1            # 1: on a wet kerb (or wet grass) the grip the car reports is 13 % (30 %) lower than on the road beside it. The speed plan took

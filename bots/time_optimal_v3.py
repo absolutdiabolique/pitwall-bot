@@ -112,7 +112,27 @@ ERS_HARV = 0.35       # harvest on the throttle where a joule buys less than thi
 BIAS_GAIN = 0.0      # brake balance shift per degC of front-rear temperature difference
 WAKE_GEO = 1            # 1: the dirty air of the cars ahead is worked out for every node of the speed plan from where they will be
 WAKE_M = 0.5            # m by which a wake is taken to be wider than it is
+OWN_PLAN = 1            # 1: a car more than OWN_G m ahead sets no speed cap while our own speed plan keeps us OWN_M m (and 0.05 s) behind where it is
+OWN_G, OWN_M = 25.0, 6.0   #    going to be for the next 3.6 s. Without it a car in the slow corner after a fast bend had us brake in mid-bend, as if
+                        #    the little braking the bend leaves were all we would ever have, and the car ran wide at the exit: track limits
+OWN_V = 0.9             # ... and only a car that is, where it is now, at least this share of our own planned speed there: one that is slower
+                        #    than we would be is one we are catching, however far ahead (without this: contact with slower cars in bends)
+OWN_T = 0.6             # ... and only a car at least this many seconds up the road: closer than that we are following it, and the careful rule holds
+SURF_W = 1             # 1: the kerb factor of the line is brought from the wetness it was planned for to the wetness now (0: the wet
+                       #    was taken off twice once the line had been planned anew in the rain: kerbs at 0.6 instead of 0.8)
+KERB_WET = 1            # 1: on a wet kerb (or wet grass) the grip the car reports is 13 % (30 %) lower than on the road beside it. The speed plan took
+                        #    that for the road ahead, dropped by 10 m/s the moment the car touched the exit kerb, and the braking that followed
+                        #    took the steering with it: off the road, in the rain, at the exit of fast bends
 CAP_T = 1               # 1: behind a car we count on the braking each part of the approach leaves us; 0: on the least of the next second
+TOW_HOLD = 1            # 1: stay in the wake of the car ahead on a straight until we close fast enough to pass it
+TOW_SEEK = 1            # 1: and move back to the line behind it from a lane beside its path
+TOW_V, TOW_GAP, TOW_Y = 30.0, 40.0, 1.3      # m/s we must be doing, m behind it at most (nose to tail), m beside its path at most
+TOW_ROAD, TOW_T = 150.0, 1.6                 # m and s of road without a braking point that must lie ahead
+TOW_MIN, TOW_PULL = 4.0, 1.5                 # pull out at this many m, or when we would reach the car in this many s
+TOW_ROOM, TOW_REACH = 6.0, 6.5               # seek only with this many m more than that, and from at most this far beside its path
+TOW_SEEN = 20                                # looks at a car in corners before we believe its pace there
+TOW_PACE = 0.84                              # only behind cars that take corners at least this fast against our plan (speed squared):
+                                             # a slower one brakes early, and is passed there from a lane beside it
 TOW = 1                 # 1: candidate paths are tried with the tow (24 % less drag) and dirty air (18 % less downforce) they would really have
 STRAIGHTS = 1           # 1: on the straights of our plan a car ahead is expected to go as fast as its engine allows, whatever its pace in the bends
 ARCS = 1                # 1: other cars' progress along the centreline allows for which side of the bend they are on
@@ -157,6 +177,8 @@ QDBG = {}
 Q_BATT, Q_TYRE = 0, 4       # battery and tyre level of the team's first car, the only one that drives in qualifying (its lap places both cars); battery 0 = same car as its team mate
 SETUP = {"downforce": 3, "drag": 10, "battery": 0, "tyres": 4, "weight": 4}
 QSET = {}             # the qualifying car, if it is a different one
+TYRE_24 = 9            # tyre level of the car for the 24-hour race (0: the usual one): rain most of the day, and every stop there costs half a lap
+ESET = {}             # that car
 
 P = {}
 TRACK = {}
@@ -445,6 +467,7 @@ def _finish_line(pl, n):
     px, py, dx, dy, l, k, _ = pl.geom(n)
     hd = np.unwrap(np.arctan2(dy, dx))                        # heading of segment i -> i+1
     sf = pl.surface(n)[0]
+    LINE["surfw"] = pl.wetness
     T, V = pl.ers_plan(k, l, sf)
     cxs, cys, cdx, cdy, cl, ck, _ = pl.geom(np.zeros(pl.N))
     N1 = (np.roll(n, -1) - np.roll(n, 1)) / (cl + np.roll(cl, 1))
@@ -647,6 +670,9 @@ def init(track, params):
         SETUP.update(choose_setup(pl, (1.0,)))
         if SETUP["downforce"] > 2 and left() > 2.2 * (t1 - left()) + 0.1:      # bends that are not flat out: the car for worn tyres
             SETUP.update(choose_setup(pl, SETUP_GRIP))
+        ESET.clear()
+        if ENDURO and TYRE_24 and TYRE_24 != TYRE_LEVEL:
+            ESET.update(choose_setup(pl, SETUP_GRIP if SETUP["downforce"] > 2 else (1.0,), None, TYRE_24))
         QSET.clear()
         if Q_AUTO and left() > 0.5:
             QSET.update(choose_q(pl) or {})
@@ -732,6 +758,8 @@ def setup(ctx):
     car for one fast lap. The two cars are separate copies of this script and only know their id here: the first car is
     asked first and (as the game hands out ids) has the odd one. If either is not so, both get the race car."""
     cid = ctx.get("car_id") if isinstance(ctx, dict) else None
+    if ENDURO and ESET and isinstance(ctx, dict) and ctx.get("endurance"):
+        return dict(ESET)
     if QSET and isinstance(cid, int) and not (ENDURO and ctx.get("endurance")):       # the 24-hour race has no qualifying
         seen = np.__dict__.setdefault("_pw_first_car", {})      # the one thing both copies can see
         if seen.setdefault((ctx.get("race_id"), globals().get("__file__")), cid) == cid and cid % 2 == 1:
@@ -2020,6 +2048,44 @@ def round_cars(j, v, y_me, amax, cars, XS, YS):
     return out
 
 
+def tow_hold(cars, j, v, y_me, me):
+    """"hold" while the wake of the car ahead is worth more than a free lane: it is close ahead on our path, no braking
+    point is near, and we are not yet coming up to it fast enough to need the room for getting out from behind it.
+    "seek" when all that holds but we are beside its path and it is on the planned line: go back to the line. Else a
+    word for why not."""
+    N, U, NL = LINE["N"], LINE["U"], LINE["n"]
+    pace, top = CAR.setdefault("corner", {}), LINE.get("utop")
+    if top is None:
+        top = LINE["utop"] = 0.75 * max(U)
+    for q in cars:                                           # how fast the cars ahead take the corners, against our plan there
+        if CAR_LEN < q[0] < 100.0 and q[1] > 20.0:
+            u_ = U[(j + int(q[0] / 4.0 + 0.5)) % N]
+            if u_ < top:
+                r, o = min(1.2, q[1] * q[1] / u_), pace.setdefault(q[5]["name"], [0.0, 0])
+                o[0], o[1] = o[0] + max(0.03, 1.0 / (o[1] + 1.0)) * (r - o[0]), o[1] + 1
+    if v < TOW_V or me["laps"] == 0 and me["s"] < 300.0:
+        return "slow"
+    a = min((q for q in cars if 1.0 < q[0] - CAR_LEN < TOW_GAP), key=lambda q: q[0], default=None)
+    if a is None:
+        return "nocar"
+    o = pace.get(a[5]["name"])
+    if o is None or o[1] < TOW_SEEN or o[0] < TOW_PACE:      # not seen in a corner yet: no reason to wait behind it
+        return "slowcar"
+    for i in range(int(max(TOW_ROAD, TOW_T * v) / 4.0)):     # the line brakes: 3 % of v^2 in 12 m is 11 m/s2 at 300 km/h
+        if U[(j + i + 3) % N] < 0.97 * U[(j + i) % N]:
+            return "brake"
+    room = a[0] - CAR_LEN - max(TOW_MIN, TOW_PULL * (v - a[1]))
+    if room <= 0.0:
+        return "pull"
+    its = a[2] - NL[(j + int(a[0] / 4.0 + 0.5)) % N]         # how far it is from the planned line, and we from its path
+    off = y_me - NL[j] - its
+    if abs(off) < TOW_Y:
+        return "hold"
+    if TOW_SEEK and room > TOW_ROOM and abs(off) < TOW_REACH and abs(its) < 1.0:
+        return "seek"
+    return "lane"
+
+
 def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax, u=0.0):
     """Decide where to be sideways: right of +2.8 m for the pit entry, otherwise the best of the planned line and a
     few lanes given where the other cars are going. Returns the speed cap set by a car we have to follow, and how deep
@@ -2153,6 +2219,14 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax, u=0.0):
             lim = np.where(gone | np.array([t[0] == "way" for t in tag]), 1.03, 0.95)
             bad = (over > max(0.0, over[0]) + 0.3) | (bend > np.maximum(lim, bend[0])) | (out > max(0.0, out[0]) + 0.02)
             sc = np.where(bad & ~stays, -1e9, sc)
+            if TOW_HOLD:
+                tw = tow_hold(cars, j, v, y_me, me)
+                if tw == "hold":                              # keep the path we are on
+                    sc = np.where(stays, sc, -1e9)
+                elif tw == "seek":                            # the best way back to the line that touches nobody
+                    ok = gone & (sc > -1e8) & (cost < 3.0)
+                    if ok.any():
+                        sc = np.where(ok, sc + 50.0, sc)
             here = float(sc[stays].max())
             dw = dwell > 0 and float(cost[0]) <= 3.0
             q = int(np.argmax(np.where(stays, -1e9, sc)))
@@ -2192,6 +2266,21 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax, u=0.0):
     fbl = max(fb, min(CBM, CB * math.sqrt(max(0.0, grip * grip - min(use, grip) ** 2))))
     seen = CAR.get("seen") or {}
     CAR["seen"] = {q[5]["name"]: q[1] for q in cars}
+    xp = None                                                # how far our own speed plan takes us, step by step (it is a limit: never further)
+    if OWN_PLAN and CAR.get("usp") and any(q[0] > OWN_G for q in cars):
+        j0, us0 = CAR["usp"]
+        i0 = (j - j0) % N
+        if i0 < 6:
+            xp, x_, t_, va, ln, i_ = [], 0.0, 0.0, max(v, 1.0), 4.0 * (1.0 - u), i0 + 1
+            for q in range(STEPS):
+                tq = (q + 1) * DT
+                while True:
+                    ve = min(math.sqrt(us0[i_]) if i_ < len(us0) else va, math.sqrt(va * va + 20.0 * ln))
+                    dt_ = ln / max(1.0, 0.5 * (va + ve))
+                    if t_ + dt_ >= tq:
+                        break
+                    x_, t_, va, ln, i_ = x_ + ln, t_ + dt_, ve, 4.0, i_ + 1
+                xp.append(x_ + ln * (tq - t_) / dt_)
     st_me = max(0.4, 1.0 - between(KC, j, u) * y_me) if ARCS else 1.0     # metres driven per metre of centreline where we are
     for g, vo, yo, xs, ys, o in cars:
         if (-2.5 < g < CAR_LEN + 0.5 and abs(y_me) > 5.0 and abs(yo) < abs(y_me) and yo * y_me > 0
@@ -2203,11 +2292,15 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax, u=0.0):
             continue
         if g < CAR_LEN - 0.2:
             continue
+        clear = (xp is not None and g > max(OWN_G, OWN_T * v) and vo * vo >= OWN_V * OWN_V * us0[min(len(us0) - 1, i0 + 1 + int(g / 4.0))]
+                 and all(xp[q] < xs[q] - CAR_LEN - GAP - OWN_M - 0.05 * v for q in range(STEPS)))
         closing = max(0.5, v + 2.0 - vo)
         q = min(STEPS - 1, int((g - CAR_LEN) / closing / DT))
         side = min(abs(path_y(g) - yo), abs(path_y(xs[q]) - ys[q]))
         gp = max(CAR_LEN, g - max(0.0, v - vo))
         air = max(air, (1 - gp / 80.0) * (1 - side / (2.5 + 0.03 * gp)))
+        if clear:
+            continue
         if abs(path_y(g) - yo) < SIDE - 0.25:                # right behind it now
             gap = g - CAR_LEN - GAP
             ve = vo + 3.0 * max(-2.5, min(0.0, vo - seen.get(o["name"], vo)))      # already braking: it will be slower
@@ -2573,9 +2666,13 @@ def pilot(state):
     gl_, gr_ = rubber(me, 0.68, 0.5), rubber(me, 0.32, 0.5)     # left turn loads the right tyres
     bl_, br_ = rubber(me, 0.62, 0.38), rubber(me, 0.38, 0.38)
     dry_wet = me["tyre_grip_factor"] / max(0.05, me.get("road_grip", 1.0) * rubber_now(me))
+    if KERB_WET and me.get("surface") in ("kerb", "grass") and me.get("wetness", wn) > 0.0:
+        q = P["surface"][me["surface"]]
+        dry_wet *= q / max(0.05, q - (0.12 if me["surface"] == "kerb" else 0.15) * me.get("wetness", wn))
     cells = [p["lines"] for p in state["ahead"]]
     wet0 = grip_at(me["tyre"], me.get("wetness", wn)) if WET_AHEAD and wn > 0.01 else 0.0
     NL, SF = LINE["n"], LINE["surf"]
+    sw = LINE.get("surfw", 0.0) if SURF_W else 0.0
     airs = None
     if isinstance(air, list):                                # node by node; what we feel now fades out over the first 20 m
         w0 = me.get("wake", 0.0)
@@ -2635,8 +2732,8 @@ def pilot(state):
             sf = 1.0 if abs(nj) < 7.5 else kerb if abs(nj) < 8.9 else P["surface"]["grass"]
         else:
             sf = SF[jj]
-            if sf < 1.0 and wn > 0.02:
-                sf = 1.0 - (1.0 - sf) * (1.0 - kerb) / (1.0 - P["surface"]["kerb"])
+            if sf < 1.0 and (wn > 0.02 or sw > 0.0):
+                sf = 1.0 - (1.0 - sf) * (1.0 - kerb) / (1.0 - P["surface"]["kerb"] + 0.12 * sw)
         cg *= sf
         hh = HD[jj]
         tw = wx * math.cos(hh) + wy * math.sin(hh)

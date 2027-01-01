@@ -17,6 +17,25 @@ This repo contains the bot source and a benchmark harness (`tools/bench.py`) —
 - **Traffic**: learns where each rival drives and how fast, and simulates a few dozen paths 3.6 s ahead among them: racing lines made for one side of the road, lanes, smooth ways round a car, and ways back to the line. It leaves its line only when a car on it really costs time, and takes the inside on the way to the first corner. A touch is priced closer to what it really costs, and behind a slower car it follows at the distance its brakes allow, plus half a second to react. Recovers from knocks, spins and being pinned to a wall.
 - **Qualifying**: the session starts on mediums, so one flat-out lap, in for softs, then runs of an out lap, one flat-out lap and an in lap. The out lap sets the tyres up for the lap that counts: gentle where a flat-out lap overheats them on that track that day, hard where it leaves them cold. A lap that is 0.7 s down on our best is given up for new tyres.
 
+**Track limits and wet kerbs update (Dec 31 2026, evening).** In a race on the site the two cars were caught nine times with all four wheels over the white line (5 s each), at least four of them at the exit of one fast bend. Twelve copies of the bot on a copy of that track did the same, 39 times in 514 laps and nearly always at that exit, while a car alone never did. Two faults in the speed plan were behind it:
+
+- *A car far ahead in the next slow corner.* The speed limit for following a car assumed our car could only brake as hard as the bend it is in allows. A car 50-190 m ahead that had already slowed for the hairpin after a fast bend therefore gave a limit 10-20 m/s under our own plan: the bot braked in mid-bend, gave up steering for it and slid 0.4-0.6 m over the line at the exit. A car is now left out of the limit while our own speed plan, followed step by step, never comes within 16 m of where that car will be, it is more than 0.6 s ahead, and it does at least 90 % of the speed we plan for its place.
+- *Wet kerbs counted twice.* Once the line had been planned anew in the rain, its kerb factor already held the water, and the live speed plan took the water off a second time: kerbs at 0.6 of the road's grip instead of 0.8. Kerbed corner exits were driven up to 20 % too slowly in the rain, and whenever the car came back to its line (after a stop, after a pass) the plan dropped by 10 m/s in mid-bend: brakes, steering given up, over the line. The factor is now brought from the wetness the line was planned for to the wetness of the moment. A wet kerb under the car also no longer counts against the grip of the road ahead.
+- *Slipstream.* On a straight, a car close behind another of its own speed stays in the tow instead of pulling out beside it.
+- *The car for the 24-hour race* has tyre care 9 instead of 4: 0.4-1.0 % a lap faster in the rain (longer stints), level in the dry.
+
+| Test | Before | Now |
+|---|---|---|
+| 12 cars on the copied site track, 18 min, dry: times over the line per 100 laps | 6.5 (13 in 199 laps) | **1.0-1.5** (2 in 199, 3 in 198) |
+| The same track, 6 new cars and 6 old in one race, 45 min | 14 in 258 laps, 62.23 s a lap all in | **1** in 258, 62.02 s |
+| Heavy rain, 6 new cars and 6 without the wet-kerb fix, 27-30 min on each of three tracks: median lap | 67.60 / 64.98 / 73.87 s | **66.16 / 64.04 / 73.13 s** (2.1, 1.4 and 1.0 % faster); times over the line 7 -> 4 |
+| Alone in the rain, 12 laps on the mixed track (wet-kerb fix only) | 845 s | 839 s |
+| One car catching one other, 48 runs: time lost against driving alone | 1.92 s | **1.54 s** (0.37 +- 0.25 less); 41 -> 29 s to get past |
+| 4 hours with rain and two restarts of the bot, two cars | | 239 laps each, no penalty, no error |
+| Tyre care 9 against 4, dry, 90 min on three tracks (s a lap, stops counted) | 61.92 / 56.67 / 54.19 | 61.89 / 56.56 / 54.21 |
+
+In the dry the wet-kerb fix changes nothing (lap times equal to the last digit). What is left: about one car per 100 laps still runs wide in a first-lap crowd or when it meets dirty air in mid-bend.
+
 **24-hour race update (Dec 31 2026, game version `48b58c6`).** The 24 Hours of Pitwalls (midnight to midnight Pacific on Jan 1 2027, 20x points, no qualifying) adds fuel: a 110 kg tank, 0.34 kg per km, 8 kg/s at a stop, and a dry tank costs 30 s and a tow. A new upload takes each car over at its next pit stop, so the bot can still be changed during the race. What is new in the bot:
 
 - *Fuel for one stint.* Fuel only slows the car where the engine is the limit, and a stop lasts as long as the fuel takes to pour, so the least fuel that lasts the stint is the fastest. The bot asks for the laps planned for the next stint plus 1.2 laps (`fuel_load`), and the stint plans, dry and wet, never go past the fuel on board.

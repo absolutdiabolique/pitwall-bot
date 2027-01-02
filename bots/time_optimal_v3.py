@@ -157,6 +157,14 @@ LONG = 60              # laps: a longer race is planned as if this many were lef
 BOX_EARLY = 1          # 1: when both cars of the team plan to stop next lap, the one with the higher number stops now
 BOX_WIN = 9.0          # s between the two reaching the box, below which the second would have to wait
 OFF = 3.0              # m, what being off the planned line at the end of a rollout is worth
+OURS = 2.0             # m. While we stay on the path we are on, a car whose nose is less than OURS m past our tail has to look out
+OURS_Y = 2.0           # for us: it is not pictured running into us or through us, only drawing level, OURS_Y m or more to one side.
+                       # Before, a car that followed closely and braked later was pictured inside our car at every turn-in: each
+                       # path then cost a crash, ours included, the car left its line and its plan, took the bend 10 m/s slower and
+                       # gave the place away (1 Jan 2027: a second lost to one such car at the first bend of Vilanova). 50 starts
+                       # with the fastest rival 7-20 m behind: 0.73 s lost instead of 1.46, passed in 27 instead of 35. At 4.1
+                       # (until it is nearly level) two-car results are no better on equal tyres and full fields see half a knock
+                       # more per team and race: it turns in on cars that are half alongside. OURS None: as before
 FAR = 2.0              # times that is added while the nearest car ahead is still 24 m away or more (none of it at 12 m)
 MIDLIFE = 0.94          # the race line is made for tyres with this share of their fresh grip
 ML_LAPS = 14.0         # in races shorter than this many laps the tyres stay fresher: closer to full grip
@@ -1885,6 +1893,10 @@ def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D, u_=0.0):
         slot = ahead | give
         real = np.array([o[3] != "*" for o in opts])           # "*": as if the road were empty
         shy = np.array([0.0 if o[0] is mv else MORE for o in opts])      # a new path must keep a little further away than the one we are on
+        rear = None
+        if OURS is not None and (g0 < OURS - CAR_LEN).any():
+            rear = (g0 < OURS - CAR_LEN) & (shy == 0.0) & ~give
+            along = np.zeros((C, K_), bool)
         VS = np.diff(XS, axis=0, prepend=g0.T) / DT
         tow = bool(TOW and (g0 > 3.0).any())
         if tow:                                              # which way each car points against the road, and the wake we are in now
@@ -1920,6 +1932,8 @@ def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D, u_=0.0):
             yn = y0 + (yy_[b + 1] - y0) * np.minimum(1.0, z - i)
             dx = XS[q][:, None] - xn
             dy = np.abs(yn - YS[q][:, None])
+            if rear is not None:
+                along |= rear & (dx > OURS - CAR_LEN) & (dy >= OURS_Y)
             if tow:                                          # a wake runs straight back from the car: in a bend the road curves away from it
                 mid = np.clip(((xn + XS[q][:, None]) * (0.5 / D)).astype(int), 0, top)
                 sd = np.abs(yn - YS[q][:, None] + SL[q][:, None] * dx + 0.5 * kc[mid] * dx * dx)
@@ -1929,6 +1943,8 @@ def explore(mv, opts, j, v, mu, dn, amax, cars, XS, YS, D, u_=0.0):
                 dy = np.where(ahead, np.minimum(dy, np.abs(yn - yo) + 0.4), dy)
             dy = dy - wide - shy
             lap = (dy < SIDE + 0.15) & real
+            if rear is not None:
+                lap &= ~rear | along
             if lap.any():
                 gap = XS[q][:, None] - CAR_LEN - 0.8 - x
                 back = slot & lap & (dx > -3.0) & (dx < 40.0)          # it is ahead of us: slot in behind
@@ -2109,7 +2125,7 @@ def plan_moves(state, me, pit, j, v, e, y_me, mu, dn, amax, u=0.0):
     elif not entry and CAR.pop("pitmove", None):
         mv.line(100.0)
     cars, XS, YS = rivals(state, j, v, y_me, u)
-    CAR["side"] = any(abs(q[0]) < 9.0 and abs(q[2] - y_me) < 5.0 for q in cars)
+    CAR["side"] = any((abs(q[0]) < 9.0 if OURS is None else OURS - CAR_LEN < q[0] < 9.0) and abs(q[2] - y_me) < 5.0 for q in cars)
     CAR["dwell"] = dwell = CAR.get("dwell", 0) - 1
     if not cars and mv.w.d1 == 0.0 and not mv.beside():
         return 1e9, 0.0
